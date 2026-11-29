@@ -375,8 +375,18 @@
 
     document.getElementById('openExistingBtn').addEventListener('click', refreshOpenTabs);
     document.getElementById('reorderTabsBtn').addEventListener('click', async () => {
-      await sendMsg({ action: 'REORDER_TABS' });
-      refreshOpenTabs();
+      const res = await sendMsg({
+        action: 'REORDER_TABS',
+        screenWidth: window.screen?.availWidth || 1440,
+        screenHeight: window.screen?.availHeight || 900
+      });
+      await refreshOpenTabs();
+      if (res?.ok) {
+        const count = Number(res.reordered || 0);
+        setStatusMsg(count > 0 ? `Reordered ${count} tab(s).` : 'No open mail tabs to reorder.', count > 0 ? 'ok' : '');
+      } else {
+        setStatusMsg(res?.error || 'Failed to reorder tabs.', 'warn');
+      }
     });
     const refreshAllBtn = document.getElementById('refreshAllBtn') || document.getElementById('refreshAllTabsBtn');
     if (refreshAllBtn) {
@@ -386,7 +396,18 @@
       });
     }
     document.getElementById('reloadTabsBtn')?.addEventListener('click', () => sendMsg({ action: 'RELOAD_ALL_TABS' }));
-    document.getElementById('logoutAllBtn').addEventListener('click', () => sendMsg({ action: 'LOGOUT_ALL_ACCOUNTS' }));
+    document.getElementById('logoutAllBtn').addEventListener('click', async () => {
+      const res = await sendMsg({ action: 'LOGOUT_ALL_ACCOUNTS' });
+      await refreshOpenTabs();
+      setTimeout(refreshOpenTabs, 500);
+      const idsEl = document.getElementById('loginIds');
+      if (idsEl) renderHighlightedIds(idsEl, false);
+      if (res?.ok) {
+        setStatusMsg(`Logged out ${res.redirected || 0} tab(s) (${res.removed || 0} cookies cleared).`, 'ok');
+      } else {
+        setStatusMsg(res?.error || 'Failed to logout accounts.', 'warn');
+      }
+    });
     document.getElementById('closeAllBtn').addEventListener('click', async () => {
       await sendMsg({ action: 'CLOSE_ALL_MAIL_TABS' });
       refreshOpenTabs();

@@ -487,16 +487,16 @@ async function queryMailAndLoginTabs() {
   const liveInfo = ses.tabLiveInfo || {};
 
   const mailAndLoginTabs = tabs.filter((t) => {
-    const u = t.url || t.pendingUrl || '';
+    const u = t.pendingUrl || t.url || '';
     return MAIL_AND_LOGIN_URL_REGEX.test(u) || Boolean(pending[t.id]);
   });
 
   return mailAndLoginTabs.map((t) => {
     const acc = pending[t.id];
-    const u = t.url || t.pendingUrl || (acc ? getProviderLoginUrl(acc.provider || 'gmail') : '');
+    const u = t.pendingUrl || t.url || (acc ? getProviderLoginUrl(acc.provider || 'gmail') : '');
     const isLogin = LOGIN_PAGE_URL_REGEX.test(u);
     const isMail = WEBMAIL_PAGE_URL_REGEX.test(u);
-    const emailMatch = t.title?.match(/[\w.-]+@[\w.-]+\.\w+/)?.[0];
+    const emailMatch = (isLogin && t.pendingUrl) ? '' : t.title?.match(/[\w.-]+@[\w.-]+\.\w+/)?.[0];
 
     let email = emails[t.id] || acc?.email || emailMatch || '';
     if (!email && isLogin) {
@@ -522,8 +522,8 @@ async function queryMailAndLoginTabs() {
       windowId: t.windowId,
       email,
       provider,
-      tabName: t.title || email || `${provider} Tab`,
-      title: t.title || '',
+      tabName: (isLogin && t.pendingUrl) ? (email || 'Login Pending') : (t.title || email || `${provider} Tab`),
+      title: (isLogin && t.pendingUrl) ? 'Login Pending' : (t.title || ''),
       url: u,
       active: Boolean(t.active),
       status,
@@ -1454,13 +1454,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             continue;
           }
           for (const t of win.tabs) {
-            if (/mail\.google\.com|accounts\.google\.com|outlook\.(live|office|office365)\.com|login\.live\.com|login\.microsoftonline\.com|mail\.yahoo\.com|login\.yahoo\.com/i.test(t.url || '')) {
-              const email = (emails[t.id] || pending[t.id]?.email || '').toLowerCase();
+            const u = t.url || t.pendingUrl || '';
+            if (MAIL_AND_LOGIN_URL_REGEX.test(u) || Boolean(pending[t.id])) {
+              const emailMatch = t.title?.match(/[\w.-]+@[\w.-]+\.\w+/)?.[0] || '';
+              const email = (emails[t.id] || pending[t.id]?.email || emailMatch || '').toLowerCase();
               mailItems.push({
                 windowId: win.id,
+                winState: win.state,
                 tab: t,
                 email,
-                url: t.url || ''
+                url: u
               });
             }
           }
@@ -1481,41 +1484,58 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const availW = Math.max(640, Number(msg.screenWidth || 1440));
         const availH = Math.max(520, Number(msg.screenHeight || 900));
         const count = mailItems.length;
+        const uniqueWinCount = Math.max(1, new Set(mailItems.map((m) => m.windowId)).size);
+        const positionedWindows = new Set();
+        let winSlot = 0;
+        const windowTabIndex = new Map();
 
         for (let i = 0; i < count; i++) {
           const item = mailItems[i];
-          let left, top, w, h;
-          if (msg.layout === 'tile') {
-            const cols = Math.ceil(Math.sqrt(count));
-            const rows = Math.ceil(count / cols);
-            w = Math.max(480, Math.floor(availW / cols));
-            h = Math.max(240, Math.floor(availH / rows));
-            const col = i % cols;
-            const row = Math.floor(i / cols);
-            left = Math.max(0, Math.min(availW - w, col * w));
-            top = Math.max(0, Math.min(availH - h, row * h));
-          } else {
-            // Diagonal staggered positioning: left = baseX + i * 36, top = baseY + i * 36
-            // Ensure start coordinates sit below OS menu/task bars (>=48px) to prevent OS clamping
-            const baseX = Math.max(0, Number(msg.baseX ?? 36));
-            const baseY = Math.max(48, Number(msg.baseY ?? 50));
-            w = Math.max(480, Math.min(availW - 100, Math.round(availW * 0.45)));
-            h = Math.max(320, Math.min(availH - 100, Math.round(availH * 0.55)));
-            const maxL = Math.max(100, availW - Math.ceil(w * 0.5));
-            const maxT = Math.max(100, availH - Math.ceil(h * 0.5));
-            left = (baseX + i * 36) % maxL;
-            top = (baseY + i * 36) % maxT;
+          if (!positionedWindows.has(item.windowId)) {
+            let left, top, w, h;
+            if (msg.layout === 'tile') {
+              const cols = Math.ceil(Math.sqrt(uniqueWinCount));
+              const rows = Math.ceil(uniqueWinCount / cols);
+              w = Math.max(480, Math.floor(availW / cols));
+              h = Math.max(240, Math.floor(availH / rows));
+              const col = winSlot % cols;
+              const row = Math.floor(winSlot / cols);
+              left = Math.max(0, Math.min(availW - w, col * w));
+              top = Math.max(0, Math.min(availH - h, row * h));
+            } else {
+              // Diagonal staggered positioning: left = baseX + winSlot * 36, top = baseY + winSlot * 36
+              // Ensure start coordinates sit below OS menu/task bars (>=48px) to prevent OS clamping
+              const baseX = Math.max(0, Number(msg.baseX ?? 36));
+              const baseY = Math.max(48, Number(msg.baseY ?? 50));
+              w = Math.max(480, Math.min(availW - 100, Math.round(availW * 0.45)));
+              h = Math.max(320, Math.min(availH - 100, Math.round(availH * 0.55)));
+              const maxL = Math.max(100, availW - Math.ceil(w * 0.5));
+              const maxT = Math.max(100, availH - Math.ceil(h * 0.5));
+              left = (baseX + winSlot * 36) % maxL;
+              top = (baseY + winSlot * 36) % maxT;
+            }
+
+            if (item.winState && item.winState !== 'normal') {
+              await chrome.windows.update(item.windowId, { state: 'normal' }).catch(() => { });
+            }
+            await chrome.windows.update(item.windowId, {
+              left,
+              top,
+              width: w,
+              height: h,
+              focused: true
+            }).catch(() => { });
+            positionedWindows.add(item.windowId);
+            winSlot += 1;
           }
 
-          await chrome.windows.update(item.windowId, {
-            left,
-            top,
-            width: w,
-            height: h,
-            focused: true
-          }).catch(() => { });
-          await chrome.tabs.move(item.tab.id, { index: i }).catch(() => { });
+          const targetIdx = windowTabIndex.get(item.windowId) || 0;
+          windowTabIndex.set(item.windowId, targetIdx + 1);
+          await chrome.tabs.move(item.tab.id, { index: targetIdx }).catch(() => { });
         }
+
+        const refreshedTabs = await queryMailAndLoginTabs();
+        sendWs({ type: 'PONG_TABS', tabs: refreshedTabs, total: refreshedTabs.length, timestamp: Date.now() }).catch(() => { });
 
         return sendResponse({ ok: true, reordered: count });
       }
@@ -1541,32 +1561,45 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case 'LOGOUT_ALL_ACCOUNTS': {
         const domains = [
-          'google.com', 'accounts.google.com', 'mail.google.com',
-          'live.com', 'login.live.com', 'microsoftonline.com', 'outlook.live.com', 'outlook.office.com', 'outlook.office365.com',
+          'google.com', 'gmail.com', 'accounts.google.com', 'mail.google.com',
+          'live.com', 'login.live.com', 'microsoftonline.com', 'outlook.com', 'outlook.live.com', 'outlook.office.com', 'outlook.office365.com',
+          'office.com', 'office365.com',
           'yahoo.com', 'login.yahoo.com', 'mail.yahoo.com'
         ];
+        const seenCookies = new Set();
         let removed = 0;
         for (const domain of domains) {
           const list = await chrome.cookies.getAll({ domain }).catch(() => []);
-          await Promise.all((list || []).map((c) => {
+          const uniqueBatch = [];
+          for (const c of (list || [])) {
+            const key = `${c.storeId || ''}|${c.domain || ''}|${c.path || '/'}|${c.name || ''}`;
+            if (seenCookies.has(key)) continue;
+            seenCookies.add(key);
+            uniqueBatch.push(c);
+          }
+          await Promise.all(uniqueBatch.map((c) => {
             const proto = c.secure ? 'https' : 'http';
             const host = String(c.domain || domain).replace(/^\./, '');
             const url = `${proto}://${host}${c.path || '/'}`;
             removed += 1;
-            return chrome.cookies.remove({ url, name: c.name }).catch(() => { });
+            return chrome.cookies.remove({
+              url,
+              name: c.name,
+              ...(c.storeId ? { storeId: c.storeId } : {})
+            }).catch(() => { });
           }));
         }
 
         const tabs = await chrome.tabs.query({}).catch(() => []);
         let redirected = 0;
         for (const t of tabs) {
-          const url = t.url || '';
+          const url = t.url || t.pendingUrl || '';
           let targetLoginUrl = null;
-          if (/google\.com|mail\.google\.com|accounts\.google\.com/i.test(url)) {
+          if (/mail\.google\.com|accounts\.google\.com|myaccount\.google\.com|gmail\.com/i.test(url)) {
             targetLoginUrl = 'https://accounts.google.com/';
           } else if (/outlook\.(live|office|office365)\.com|login\.live\.com|login\.microsoftonline\.com|live\.com/i.test(url)) {
             targetLoginUrl = 'https://login.live.com/';
-          } else if (/yahoo\.com|mail\.yahoo\.com|login\.yahoo\.com/i.test(url)) {
+          } else if (/mail\.yahoo\.com|login\.yahoo\.com/i.test(url)) {
             targetLoginUrl = 'https://login.yahoo.com/';
           }
           if (targetLoginUrl) {
@@ -1575,8 +1608,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        await setSession({ pendingLogins: {}, tabEmails: {}, verificationStatuses: {} });
+        for (const timer of pendingQueueTimers) clearTimeout(timer);
+        pendingQueueTimers.clear();
+        await chrome.alarms.clear('relay_login_queue').catch(() => { });
+        await setSession({ pendingLogins: {}, tabEmails: {}, verificationStatuses: {}, tabLiveInfo: {}, loginQueue: null });
         chrome.runtime.sendMessage({ action: 'VERIFICATION_STATUS_UPDATE', statuses: {} }).catch(() => { });
+        const refreshedTabs = await queryMailAndLoginTabs();
+        sendWs({ type: 'PONG_TABS', tabs: refreshedTabs, total: refreshedTabs.length, timestamp: Date.now() }).catch(() => { });
 
         return sendResponse({ ok: true, removed, redirected });
       }
