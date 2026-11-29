@@ -1,6 +1,29 @@
 (function () {
   'use strict';
 
+  /**
+   * ============================================================================
+   * ARCHITECTURAL COMPARISON & LESSONS LEARNED FROM relay-extension-original:
+   * ============================================================================
+   * 1. Orchestration Model:
+   *    - Original (relay-extension-original/script/yahoo/yahoo_srv.js): Self-contained
+   *      Yahoo RPA client. Handled auto-zoom via background messages (setTabZoom)
+   *      rather than mutating in-page CSS zoom or dispatching synthetic window resize events.
+   *    - NewShooter: Centralized Node.js controller dispatches EXECUTE_DISPATCH tasks.
+   *
+   * 2. Window Sizing & Responsive Webmail Behavior:
+   *    - Original: In small browser windows, Yahoo collapses the primary navigation rail.
+   *      The original extension matched compact icons directly ([data-test-id="icon-btn-compose"])
+   *      and did not trigger window resize events during mail sending.
+   *    - Root Cause in NewShooter: Fallback d set document.body.style.zoom = '0.75' and fired
+   *      window.dispatchEvent(new Event('resize')), creating visual flicker without expanding
+   *      media-query boundaries, causing compose detection to fail and task status FAILED.
+   *    - Fix: Eliminated Fallback d (DOM zoom mutation & synthetic resize). Implemented open
+   *      compose pane detection, unified selectors (a[data-test-id="compose-button"],
+   *      [data-test-id="icon-btn-compose"]), drawer toggle, and keyboard shortcuts 'm'/'c'.
+   * ============================================================================
+   */
+
   const DOM = window.NewShooterDOM;
   const TAGS = window.NewShooterTags;
   let abortFlag = false;
@@ -38,63 +61,57 @@
 
   async function openYahooCompose() {
     const toFieldSelector = '#message-to-field, input[aria-label*="To" i]';
+
+    // 1. Check if compose is already open
     const existing = document.querySelector(toFieldSelector);
     if (existing && DOM.isElementVisible(existing)) return true;
+    if (document.querySelector('[data-test-id="compose-container"], [data-test-id="compose-pane"], #ySmallCompose')) {
+      if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
+    }
 
-    // Standard compose button: [data-test-id="compose-button"], a[href*="/compose"]
-    let composeBtn = await DOM.waitForElement('[data-test-id="compose-button"], a[href*="/compose"], button[aria-label*="Compose" i]', 2000);
+    // 2. Comprehensive compose button selectors (Desktop standard + compact + original parity)
+    const composeSelectors = [
+      'a[data-test-id="compose-button"]',
+      '[data-test-id="compose-button"]',
+      'a[href*="/compose"]',
+      'a[href*="/d/compose"]',
+      '[data-test-id="icon-btn-compose"]',
+      'button[aria-label*="Compose" i]',
+      'button[title*="Compose" i]',
+      'a[aria-label*="Compose" i]',
+      '[data-icon="compose"]'
+    ].join(', ');
+
+    let composeBtn = await DOM.waitForElement(composeSelectors, 1500);
     if (composeBtn) {
       await DOM.cdpClickElement(composeBtn);
       if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
     }
 
-    // Fallback a) Compact compose button / icon
+    // 3. Fallback a) Compact compose button / icon
     const compactBtn = await DOM.waitForElement('[data-test-id="icon-btn-compose"], a[aria-label*="Compose" i], [data-icon="compose"], button[title*="Compose" i]', 2000);
     if (compactBtn) {
       await DOM.cdpClickElement(compactBtn);
       if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
     }
 
-    // Fallback b) Keyboard shortcut 'm' or 'c'
+    // 4. Fallback b) Navigation hamburger menu
+    const menuBtn = document.querySelector('button[data-test-id="navigation-toggle"], button[aria-label*="Navigation" i], button[aria-label*="Menu" i]');
+    if (menuBtn) {
+      await DOM.cdpClickElement(menuBtn);
+      await DOM.sleep(300);
+      composeBtn = await DOM.waitForElement(composeSelectors, 2500);
+      if (composeBtn) {
+        await DOM.cdpClickElement(composeBtn);
+        if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
+      }
+    }
+
+    // 5. Fallback c) Keyboard shortcuts 'm' and 'c'
     DOM.simulateKeyPress('m');
     if (await DOM.waitForElement(toFieldSelector, 2000)) return true;
     DOM.simulateKeyPress('c');
     if (await DOM.waitForElement(toFieldSelector, 2000)) return true;
-
-    // Fallback c) Navigation hamburger menu
-    const menuBtn = document.querySelector('button[data-test-id="navigation-toggle"], button[aria-label*="Navigation" i], button[aria-label*="Menu" i]');
-    if (menuBtn) {
-      await DOM.cdpClickElement(menuBtn);
-      await DOM.sleep(400);
-      composeBtn = await DOM.waitForElement('[data-test-id="compose-button"], a[href*="/compose"]', 2000);
-      if (composeBtn) {
-        await DOM.cdpClickElement(composeBtn);
-        if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
-      }
-    }
-
-    // Fallback d) Temporarily apply zoom (document.body.style.zoom = "0.75")
-    const origZoom = document.body.style.zoom || '';
-    try {
-      document.body.style.zoom = '0.75';
-      window.dispatchEvent(new Event('resize'));
-      await DOM.sleep(400);
-
-      composeBtn = await DOM.waitForElement('[data-test-id="compose-button"], a[href*="/compose"], [data-test-id="icon-btn-compose"]', 2000);
-      if (composeBtn) {
-        await DOM.cdpClickElement(composeBtn);
-        if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
-      }
-
-      DOM.simulateKeyPress('m');
-      if (await DOM.waitForElement(toFieldSelector, 2000)) return true;
-    } finally {
-      if (origZoom) {
-        document.body.style.zoom = origZoom;
-      } else {
-        document.body.style.removeProperty('zoom');
-      }
-    }
 
     return false;
   }

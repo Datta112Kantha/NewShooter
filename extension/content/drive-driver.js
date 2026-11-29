@@ -3,40 +3,58 @@
 
   const DOM = window.NewShooterDOM;
 
+  function triggerClick(el) {
+    if (!el) return;
+    try {
+      if (typeof el.onclick === 'function') {
+        el.onclick.call(el, new MouseEvent('click', { bubbles: true, cancelable: true }));
+      }
+    } catch (_) {}
+    try {
+      el.click();
+    } catch (_) {}
+  }
+
   async function autoShareAndGetLink() {
     const shareBtn = document.querySelector('button[aria-label*="Share" i], [data-tooltip*="Share" i], [role="button"][aria-label*="Share" i]');
-    if (shareBtn && DOM.isElementVisible(shareBtn)) {
-      await DOM.cdpClickElement(shareBtn);
-      await DOM.sleep(900);
+    if (shareBtn) {
+      triggerClick(shareBtn);
+      await DOM.sleep(300);
     }
 
     // Switch Restricted -> Anyone with the link if role option menu is present
     const accessTriggers = document.querySelectorAll('button, [role="button"], [role="combobox"], [role="menuitem"]');
     for (const el of accessTriggers) {
-      if (!DOM.isElementVisible(el)) continue;
       const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
       if (txt.includes('restricted') || txt.includes('change to anyone')) {
-        await DOM.cdpClickElement(el);
-        await DOM.sleep(500);
+        triggerClick(el);
+        await DOM.sleep(300);
         const anyoneOpt = [...document.querySelectorAll('[role="menuitem"], [role="option"], li, button')]
-          .find((cand) => DOM.isElementVisible(cand) && (cand.innerText || '').toLowerCase().includes('anyone with the link'));
+          .find((cand) => (cand.innerText || '').toLowerCase().includes('anyone with the link'));
         if (anyoneOpt) {
-          await DOM.cdpClickElement(anyoneOpt);
-          await DOM.sleep(600);
+          triggerClick(anyoneOpt);
+          await DOM.sleep(300);
         }
         break;
       }
     }
 
+    const copyBtn = [...document.querySelectorAll('button, [role="button"]')]
+      .find((el) => (el.innerText || '').toLowerCase().includes('copy link'));
+    if (copyBtn) {
+      triggerClick(copyBtn);
+      await DOM.sleep(200);
+    }
+
     const linkInput = document.querySelector('input[readonly][value*="drive.google.com"], input[type="url"], input[value*="https://drive.google.com"]')
       || [...document.querySelectorAll('input')].find((el) => /drive\.google\.com/i.test(el.value || ''));
     const url = linkInput?.value || window.location.href;
-    const copyBtn = [...document.querySelectorAll('button, [role="button"]')]
-      .find((el) => DOM.isElementVisible(el) && (el.innerText || '').toLowerCase().includes('copy link'));
-    if (copyBtn) await DOM.cdpClickElement(copyBtn);
+
     const doneBtn = [...document.querySelectorAll('button, [role="button"]')]
-      .find((el) => DOM.isElementVisible(el) && (el.innerText || '').trim().toLowerCase() === 'done');
-    if (doneBtn) await DOM.cdpClickElement(doneBtn);
+      .find((el) => (el.innerText || '').trim().toLowerCase() === 'done');
+    if (doneBtn) {
+      triggerClick(doneBtn);
+    }
 
     return { ok: Boolean(url), url };
   }

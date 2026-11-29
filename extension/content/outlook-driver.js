@@ -1,6 +1,31 @@
 (function () {
   'use strict';
 
+  /**
+   * ============================================================================
+   * ARCHITECTURAL COMPARISON & LESSONS LEARNED FROM relay-extension-original:
+   * ============================================================================
+   * 1. Orchestration Model:
+   *    - Original (relay-extension-original/script/outlook_srv.js): Autonomous Outlook RPA
+   *      script. Auto-zoom was performed via chrome.tabs.setZoom in the background worker
+   *      when the left navigation rail collapsed, never mutating document.body.style.zoom
+   *      or firing synthetic window resize events.
+   *    - NewShooter: Centralized Node controller orchestrates and sends EXECUTE_DISPATCH tasks.
+   *
+   * 2. Window Sizing & Responsive Webmail Behavior:
+   *    - Original: In small windows, Outlook collapses the command bar into a single-icon
+   *      rail or hamburger menu. The original extension targeted compact icons and shortcuts.
+   *    - Root Cause in NewShooter: Fallback d mutated document.body.style.zoom = '0.75' and
+   *      dispatched synthetic window resize events. Because CSS zoom in Chromium does not
+   *      affect viewport media query thresholds, the compose button remained hidden, leading
+   *      to send failures and perceived browser resizing loops.
+   *    - Fix: Removed Fallback d (DOM zoom mutation & synthetic resize). Implemented open compose
+   *      pane detection, unified selectors (button[data-testid="ComposeButton"],
+   *      button[aria-label*="New mail" i], [data-icon-name="MailAdd"]), side pane toggles,
+   *      and keyboard shortcut 'n'.
+   * ============================================================================
+   */
+
   const DOM = window.NewShooterDOM;
   const TAGS = window.NewShooterTags;
   let abortFlag = false;
@@ -40,33 +65,47 @@
 
   async function openOutlookCompose() {
     const toFieldSelector = 'div[aria-label="To"][contenteditable="true"], input[aria-label="To"]';
+
+    // 1. Check if compose is already open
     const existing = document.querySelector(toFieldSelector);
     if (existing && DOM.isElementVisible(existing)) return true;
-
-    // Standard compose button: button[aria-label*="New mail" i], button[data-testid="ComposeButton"]
-    let newMailBtn = await DOM.waitForElement('button[aria-label*="New mail" i], button[data-testid="ComposeButton"], [aria-label*="New message" i]', 2000);
-    if (newMailBtn) {
-      await DOM.cdpClickElement(newMailBtn);
+    if (document.querySelector('div[aria-label*="Compose" i], div[data-testid="ComposeContainer"], #outSmallCompose, input[aria-label="Add a subject"]')) {
       if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
     }
 
-    // Fallback a) Keyboard shortcut 'n' (standard Outlook shortcut to compose)
-    DOM.simulateKeyPress('n');
-    if (await DOM.waitForElement(toFieldSelector, 2500)) return true;
+    // 2. Comprehensive compose button selectors (Desktop standard + compact + FluentUI icons + original parity)
+    const composeSelectors = [
+      'button[aria-label*="New mail" i]',
+      'button[data-testid="ComposeButton"]',
+      '[aria-label*="New message" i]',
+      'button[id*="splitButton-btn"]',
+      'button[aria-label*="New" i]:not([aria-label*="folder" i])',
+      '[data-icon-name="MailAdd"]',
+      'button i[data-icon-name="ComposeRegular"]',
+      '[data-testid="fluent-icon-mail-add"]'
+    ].join(', ');
 
-    // Fallback b) Hamburger menu button[aria-label*="Navigation" i]
+    let newMailBtn = await DOM.waitForElement(composeSelectors, 1500);
+    if (newMailBtn) {
+      const btn = newMailBtn.closest('button') || newMailBtn;
+      await DOM.cdpClickElement(btn);
+      if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
+    }
+
+    // 3. Fallback a) Navigation launcher / side pane
     const navBtn = document.querySelector('button[aria-label*="Navigation" i], button[aria-label*="App launcher" i], button[aria-label*="Side pane" i], button[aria-label*="Show navigation" i]');
     if (navBtn) {
       await DOM.cdpClickElement(navBtn);
-      await DOM.sleep(400);
-      newMailBtn = await DOM.waitForElement('button[aria-label*="New mail" i], button[data-testid="ComposeButton"], [aria-label*="New message" i]', 2000);
+      await DOM.sleep(300);
+      newMailBtn = await DOM.waitForElement(composeSelectors, 2500);
       if (newMailBtn) {
-        await DOM.cdpClickElement(newMailBtn);
+        const btn = newMailBtn.closest('button') || newMailBtn;
+        await DOM.cdpClickElement(btn);
         if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
       }
     }
 
-    // Fallback c) Compact icon / button
+    // 4. Fallback b) Compact icon / button
     const compactIcon = await DOM.waitForElement('button[aria-label*="New" i]:not([aria-label*="folder" i]), [data-icon-name="MailAdd"], button i[data-icon-name="ComposeRegular"], [data-testid="fluent-icon-mail-add"]', 2000);
     if (compactIcon) {
       const btn = compactIcon.closest('button') || compactIcon;
@@ -74,28 +113,9 @@
       if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
     }
 
-    // Fallback d) Temporarily apply zoom (document.body.style.zoom = "0.75")
-    const origZoom = document.body.style.zoom || '';
-    try {
-      document.body.style.zoom = '0.75';
-      window.dispatchEvent(new Event('resize'));
-      await DOM.sleep(400);
-
-      newMailBtn = await DOM.waitForElement('button[aria-label*="New mail" i], button[data-testid="ComposeButton"]', 2000);
-      if (newMailBtn) {
-        await DOM.cdpClickElement(newMailBtn);
-        if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
-      }
-
-      DOM.simulateKeyPress('n');
-      if (await DOM.waitForElement(toFieldSelector, 2500)) return true;
-    } finally {
-      if (origZoom) {
-        document.body.style.zoom = origZoom;
-      } else {
-        document.body.style.removeProperty('zoom');
-      }
-    }
+    // 5. Fallback c) Keyboard shortcut 'n' (standard Outlook shortcut to compose)
+    DOM.simulateKeyPress('n');
+    if (await DOM.waitForElement(toFieldSelector, 2500)) return true;
 
     return false;
   }

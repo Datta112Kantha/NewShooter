@@ -1,6 +1,39 @@
 (function () {
   'use strict';
 
+  /**
+   * ============================================================================
+   * ARCHITECTURAL COMPARISON & LESSONS LEARNED FROM relay-extension-original:
+   * ============================================================================
+   * 1. Orchestration Model:
+   *    - Original (relay-extension-original/script/srv.js): Decentralized RPA engine.
+   *      The content script maintains its own email queue, pacing loop (#processEmails),
+   *      and missed-email recall system (#recallEmailsToServer) via a native WebSocket client.
+   *    - NewShooter: Centralized Controller architecture (src/server/app.js & wsHub.js).
+   *      The Node.js server orchestrates multi-account load distribution, tag processing,
+   *      and dispatches discrete EXECUTE_DISPATCH tasks to tabs via the background service worker.
+   *
+   * 2. Window Sizing & Responsive Webmail Behavior:
+   *    - Original: Handled window layout strictly during tab management (reOrderTabs).
+   *      Never resized the OS browser window or mutated CSS body zoom during mail sending.
+   *      When sidebars collapsed in small windows, it leveraged robust selectors (.T-I.T-I-KE.L3),
+   *      native keyboard shortcuts, and tab-level zoom (chrome.tabs.setZoom) in the background.
+   *    - Root Cause in NewShooter: Previous driver versions implemented Fallback d which set
+   *      document.body.style.zoom = '0.75' and fired window.dispatchEvent(new Event('resize')).
+   *      In Chromium, DOM zoom does not alter CSS media query viewport boundaries. The synthetic
+   *      resize event resulted in screen flicker and failed sends.
+   *    - Fix: Removed all DOM zoom mutations and synthetic resize events. Implemented robust
+   *      existing pane detection (.AD), .T-I.T-I-KE.L3 selectors, drawer expansion, #compose URL
+   *      hash fallback navigation, and keyboard shortcut 'c'.
+   *
+   * 3. Compose Pane Lifecycle & Concurrency:
+   *    - Original: Gmail restricts open compose panes to 3. Original extension actively drained
+   *      and discarded unneeded panes (#drainAndClosePanes) before opening.
+   *    - NewShooter: Detects existing active compose dialogs (.AD, [role="dialog"]) to avoid
+   *      redundant clicks or hitting concurrency caps.
+   * ============================================================================
+   */
+
   const DOM = window.NewShooterDOM;
   const TAGS = window.NewShooterTags;
   let abortFlag = false;
@@ -42,61 +75,55 @@
 
   async function openGmailCompose() {
     const toFieldSelector = 'input[aria-label*="To" i], input[peoplekit-id], textarea[name="to"]';
+
+    // 1. Check if compose window is already open
     const existing = document.querySelector(toFieldSelector);
     if (existing && DOM.isElementVisible(existing)) return true;
+    if (document.querySelector('.AD, div[role="dialog"][aria-label*="Compose" i], input[name="subjectbox"]')) {
+      if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
+    }
 
-    // Standard compose button: div[gh="cm"], [role="button"][gh="cm"]
-    let composeBtn = await DOM.waitForElement('div[gh="cm"], [role="button"][gh="cm"]', 2000);
+    // 2. Comprehensive compose button selectors (Desktop standard, compact, & relay-extension-original parity)
+    const composeSelectors = [
+      'div[gh="cm"]',
+      '[role="button"][gh="cm"]',
+      '.T-I.T-I-KE.L3',
+      'div[role="navigation"] [role="button"][gh="cm"]',
+      '[data-action="compose"]',
+      'div[jscontroller] [aria-label*="Compose" i]',
+      'button[aria-label*="Compose" i]:not([role="textbox"])',
+      '[aria-label*="Compose" i]:not([role="textbox"]):not([contenteditable="true"])'
+    ].join(', ');
+
+    let composeBtn = await DOM.waitForElement(composeSelectors, 1500);
     if (composeBtn) {
       await DOM.cdpClickElement(composeBtn);
       if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
     }
 
-    // Fallback a) Clicking the hamburger menu (button[aria-label*="Main menu" i]) to expand navigation drawer
+    // 3. Fallback a) Expanding collapsed navigation drawer via hamburger menu
     const menuBtn = document.querySelector('button[aria-label*="Main menu" i], [aria-label*="Main menu" i][role="button"], div[aria-label*="Main menu" i]');
     if (menuBtn) {
       await DOM.cdpClickElement(menuBtn);
-      await DOM.sleep(400);
-      composeBtn = await DOM.waitForElement('div[gh="cm"], [role="button"][gh="cm"]', 2000);
+      await DOM.sleep(300);
+      composeBtn = await DOM.waitForElement(composeSelectors, 2500);
       if (composeBtn) {
         await DOM.cdpClickElement(composeBtn);
         if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
       }
     }
 
-    // Fallback b) Pressing keyboard shortcut 'c' (standard Gmail shortcut to compose)
+    // 4. Fallback b) URL Hash navigation (#compose is supported across all Gmail layouts)
+    try {
+      if (!window.location.hash.includes('compose')) {
+        window.location.hash = '#compose';
+        if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
+      }
+    } catch (_) { }
+
+    // 5. Fallback c) Standard Gmail keyboard shortcut 'c'
     DOM.simulateKeyPress('c');
     if (await DOM.waitForElement(toFieldSelector, 2500)) return true;
-
-    // Fallback c) Clicking compact compose button [aria-label*="Compose" i]
-    const compactBtn = await DOM.waitForElement('[aria-label*="Compose" i]:not([role="textbox"]):not([contenteditable="true"])', 2000);
-    if (compactBtn) {
-      await DOM.cdpClickElement(compactBtn);
-      if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
-    }
-
-    // Fallback d) If still hidden, temporarily apply zoom (document.body.style.zoom = "0.75")
-    const origZoom = document.body.style.zoom || '';
-    try {
-      document.body.style.zoom = '0.75';
-      window.dispatchEvent(new Event('resize'));
-      await DOM.sleep(400);
-
-      composeBtn = await DOM.waitForElement('div[gh="cm"], [role="button"][gh="cm"], [aria-label*="Compose" i]:not([role="textbox"])', 2000);
-      if (composeBtn) {
-        await DOM.cdpClickElement(composeBtn);
-        if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
-      }
-
-      DOM.simulateKeyPress('c');
-      if (await DOM.waitForElement(toFieldSelector, 2500)) return true;
-    } finally {
-      if (origZoom) {
-        document.body.style.zoom = origZoom;
-      } else {
-        document.body.style.removeProperty('zoom');
-      }
-    }
 
     return false;
   }

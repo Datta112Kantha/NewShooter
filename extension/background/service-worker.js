@@ -1,3 +1,26 @@
+/**
+ * ============================================================================
+ * ARCHITECTURAL COMPARISON & LESSONS LEARNED FROM relay-extension-original:
+ * ============================================================================
+ * 1. Background Service Worker Responsibilities:
+ *    - Original (relay-extension-original/script/background.js):
+ *      * Window arrangement (reOrderTabs, opencontainertabs) staggering windows with
+ *        proportional sizing. Window reorganization was strictly performed during tab
+ *        setup, NEVER during mail dispatch or shooting.
+ *      * Native Messaging host (connectNative("bin4ry_pdf_bridge")) for local PDF generation.
+ *      * Tab zoom bridge (setTabZoom) using chrome.tabs.setZoom API rather than mutating
+ *        DOM document.body.style.zoom.
+ *    - NewShooter (extension/background/service-worker.js):
+ *      * Centralized WebSocket bridge connecting to Node controller (wsHub.js).
+ *      * Routes EXECUTE_DISPATCH commands directly to target mail tabs.
+ *      * Ensures mail windows are restored from minimized state before dispatching.
+ *      * Maintains window tiling with a strict minimum tile width of 480px (REORDER_TABS)
+ *        to prevent webmail SPAs from collapsing into unusable micro-layouts.
+ *      * Proxy management via chrome.webRequest.onAuthRequired and Chrome DevTools Protocol
+ *        (CDP) integration for organic keystrokes.
+ * ============================================================================
+ */
+
 importScripts('../lib/totp.js', '../lib/verification.js', '../lib/automation-settings.js');
 
 const DEFAULT_WS_URL = 'ws://127.0.0.1:8080';
@@ -586,6 +609,17 @@ async function handleControllerMessage(msg) {
       });
       return;
     }
+    // Ensure minimized mail tab windows are restored to normal/focused state
+    if (tab.windowId) {
+      try {
+        const win = await chrome.windows.get(tab.windowId);
+        if (win && win.state === 'minimized') {
+          await chrome.windows.update(tab.windowId, { state: 'normal', focused: true });
+        } else if (win && !win.focused) {
+          await chrome.windows.update(tab.windowId, { focused: true });
+        }
+      } catch (_) { }
+    }
     chrome.tabs.sendMessage(tab.id, { action: 'EXECUTE_DISPATCH', payload: msg }, (resp) => {
       if (chrome.runtime.lastError) {
         sendWs({
@@ -704,9 +738,9 @@ async function cdpClick(tabId, x, y) {
   await ensureCdpAttached(tabId);
   await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
   await sleep(25);
-  await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+  await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
   await sleep(35);
-  await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+  await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
 }
 
 async function cdpEnter(tabId) {
@@ -1454,7 +1488,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (msg.layout === 'tile') {
             const cols = Math.ceil(Math.sqrt(count));
             const rows = Math.ceil(count / cols);
-            w = Math.max(240, Math.floor(availW / cols));
+            w = Math.max(480, Math.floor(availW / cols));
             h = Math.max(240, Math.floor(availH / rows));
             const col = i % cols;
             const row = Math.floor(i / cols);
@@ -1465,7 +1499,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             // Ensure start coordinates sit below OS menu/task bars (>=48px) to prevent OS clamping
             const baseX = Math.max(0, Number(msg.baseX ?? 36));
             const baseY = Math.max(48, Number(msg.baseY ?? 50));
-            w = Math.max(320, Math.min(availW - 100, Math.round(availW * 0.45)));
+            w = Math.max(480, Math.min(availW - 100, Math.round(availW * 0.45)));
             h = Math.max(320, Math.min(availH - 100, Math.round(availH * 0.55)));
             const maxL = Math.max(100, availW - Math.ceil(w * 0.5));
             const maxT = Math.max(100, availH - Math.ceil(h * 0.5));
