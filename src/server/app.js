@@ -1224,7 +1224,11 @@ function createServer(options = {}) {
                   isActive: true
                 });
                 pendingShoots.add(accId);
-                browserManager.launchAccount(accId).catch((err) => {
+                const relaunchOpts = { slotIndex: reopenedCount };
+                for (const key of ['screenWidth', 'screenHeight', 'availLeft', 'availTop']) {
+                  if (body[key] !== undefined) relaunchOpts[key] = body[key];
+                }
+                browserManager.launchAccount(accId, relaunchOpts).catch((err) => {
                   console.error(`Failed to re-open browser for ${accId}:`, err);
                   pendingShoots.delete(accId);
                 });
@@ -1335,11 +1339,15 @@ function createServer(options = {}) {
 
         if (req.method === 'POST' && subAction === 'launch') {
           const body = await parseBodyParams(req);
-          const launched = await browserManager.launchAccount(accountId, {
+          const launchOpts = {
             headless: body.headless,
             startUrl: body.startUrl,
             ipCheckUrl: body.ipCheckUrl
-          });
+          };
+          for (const key of ['hGap', 'vGap', 'screenWidth', 'screenHeight', 'availLeft', 'availTop', 'slotIndex', 'stagger', 'zoom']) {
+            if (body[key] !== undefined) launchOpts[key] = body[key];
+          }
+          const launched = await browserManager.launchAccount(accountId, launchOpts);
           wsHub.broadcastDashboards({ type: 'TABS_UPDATED', onlineTabs: store.listOnlineTabs() });
           return sendJson(res, 200, { ok: true, ...launched, accounts: store.listAccounts() });
         }

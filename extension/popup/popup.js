@@ -3,6 +3,7 @@
 
   const CREDS = window.NewShooterCredentials;
   const SET = window.AutomationSettings;
+  const LAYOUT_PREFS_KEY = 'popupLayoutPrefs';
   let currentStatuses = {};
   let currentTabCount = 0;
 
@@ -13,6 +14,64 @@
   function sendMsg(msg) {
     if (!hasChromeRuntime()) return Promise.resolve({ ok: false });
     return chrome.runtime.sendMessage(msg);
+  }
+
+  function getLayoutMetrics() {
+    const hSlider = document.getElementById('hSlider');
+    const vSlider = document.getElementById('vSlider');
+    return {
+      hGap: Number(hSlider?.value || 20),
+      vGap: Number(vSlider?.value || 20),
+      screenWidth: window.screen?.availWidth || 1440,
+      screenHeight: window.screen?.availHeight || 900,
+      availLeft: Number(window.screen?.availLeft || 0),
+      availTop: Number(window.screen?.availTop || 0)
+    };
+  }
+
+  function saveLayoutPrefs() {
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) return;
+    const hSlider = document.getElementById('hSlider');
+    const vSlider = document.getElementById('vSlider');
+    const gapSlider = document.getElementById('gapSlider');
+    try {
+      chrome.storage.local.set({
+        [LAYOUT_PREFS_KEY]: {
+          hGap: Number(hSlider?.value || 20),
+          vGap: Number(vSlider?.value || 20),
+          gapSec: Number(gapSlider?.value || 4)
+        }
+      });
+    } catch { }
+  }
+
+  async function restoreLayoutPrefs() {
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) return;
+    try {
+      const res = await new Promise((resolve) => {
+        chrome.storage.local.get([LAYOUT_PREFS_KEY], (data) => resolve(data || {}));
+      });
+      const prefs = res?.[LAYOUT_PREFS_KEY];
+      if (!prefs || typeof prefs !== 'object') return;
+      const hSlider = document.getElementById('hSlider');
+      const vSlider = document.getElementById('vSlider');
+      const gapSlider = document.getElementById('gapSlider');
+      if (prefs.hGap != null && hSlider) {
+        hSlider.value = String(prefs.hGap);
+        const hValEl = document.getElementById('hVal');
+        if (hValEl) hValEl.textContent = `${hSlider.value}%`;
+      }
+      if (prefs.vGap != null && vSlider) {
+        vSlider.value = String(prefs.vGap);
+        const vValEl = document.getElementById('vVal');
+        if (vValEl) vValEl.textContent = `${vSlider.value}%`;
+      }
+      if (prefs.gapSec != null && gapSlider) {
+        gapSlider.value = String(prefs.gapSec);
+        const gapValEl = document.getElementById('gapVal');
+        if (gapValEl) gapValEl.textContent = `${Number(gapSlider.value).toFixed(1)}s`;
+      }
+    } catch { }
   }
 
   function setStatusMsg(text, kind = '') {
@@ -308,15 +367,31 @@
   }
 
   document.addEventListener('DOMContentLoaded', async () => {
-    document.getElementById('hSlider').addEventListener('input', (e) => {
+    const hSliderEl = document.getElementById('hSlider');
+    const vSliderEl = document.getElementById('vSlider');
+    const gapSliderEl = document.getElementById('gapSlider');
+
+    const onHSlider = (e) => {
       document.getElementById('hVal').textContent = `${e.target.value}%`;
-    });
-    document.getElementById('vSlider').addEventListener('input', (e) => {
+      saveLayoutPrefs();
+    };
+    const onVSlider = (e) => {
       document.getElementById('vVal').textContent = `${e.target.value}%`;
-    });
-    document.getElementById('gapSlider').addEventListener('input', (e) => {
+      saveLayoutPrefs();
+    };
+    const onGapSlider = (e) => {
       document.getElementById('gapVal').textContent = `${Number(e.target.value).toFixed(1)}s`;
-    });
+      saveLayoutPrefs();
+    };
+
+    hSliderEl.addEventListener('input', onHSlider);
+    hSliderEl.addEventListener('change', onHSlider);
+    vSliderEl.addEventListener('input', onVSlider);
+    vSliderEl.addEventListener('change', onVSlider);
+    gapSliderEl.addEventListener('input', onGapSlider);
+    gapSliderEl.addEventListener('change', onGapSlider);
+
+    await restoreLayoutPrefs();
 
     const popoutBtn = document.getElementById('popoutBtn');
     if (popoutBtn) {
@@ -359,16 +434,11 @@
     document.getElementById('openTabsBtn').addEventListener('click', async () => {
       const count = Number(document.getElementById('tabNumber').value || 1);
       const provider = document.getElementById('providerSelect').value;
-      const hGap = Number(document.getElementById('hSlider').value || 20);
-      const vGap = Number(document.getElementById('vSlider').value || 20);
       await sendMsg({
         action: 'OPEN_TABS_GRID',
         count,
         provider,
-        hGap,
-        vGap,
-        screenWidth: window.screen?.availWidth || 1440,
-        screenHeight: window.screen?.availHeight || 900
+        ...getLayoutMetrics()
       });
       refreshOpenTabs();
     });
@@ -377,8 +447,7 @@
     document.getElementById('reorderTabsBtn').addEventListener('click', async () => {
       const res = await sendMsg({
         action: 'REORDER_TABS',
-        screenWidth: window.screen?.availWidth || 1440,
-        screenHeight: window.screen?.availHeight || 900
+        ...getLayoutMetrics()
       });
       await refreshOpenTabs();
       if (res?.ok) {
@@ -453,8 +522,6 @@
         return;
       }
       const gapSec = Number(document.getElementById('gapSlider').value || 4);
-      const hGap = Number(document.getElementById('hSlider').value || 20);
-      const vGap = Number(document.getElementById('vSlider').value || 20);
       const defaultProxy = document.getElementById('standaloneProxyInput').value.trim();
       const normalized = accounts.map((a) => ({ ...a, proxy: a.proxy || defaultProxy }));
       const hasSocksAuth = normalized.some((a) => /^socks/i.test(a.proxy || '') && a.proxy.includes('@'));
@@ -462,9 +529,8 @@
         action: 'START_LOGIN_QUEUE',
         accounts: normalized,
         gapSec,
-        assignExistingTabs: currentTabCount >= normalized.length,
-        hGap,
-        vGap
+        assignExistingTabs: true,
+        ...getLayoutMetrics()
       });
       setStatusMsg(
         hasSocksAuth
@@ -495,7 +561,8 @@
           bulk: lines.join('\n'),
           accounts,
           defaultProxy,
-          wsUrl: settings.wsUrl
+          wsUrl: settings.wsUrl,
+          ...getLayoutMetrics()
         });
         const errs = Array.isArray(res?.errors) ? res.errors : [];
         const navErrs = Array.isArray(res?.results) ? res.results.filter((r) => r.navError) : [];

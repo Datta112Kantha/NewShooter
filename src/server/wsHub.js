@@ -779,13 +779,18 @@ class WsHub {
         if (msg.headless !== undefined) launchOpts.headless = Boolean(msg.headless);
         if (msg.startUrl) launchOpts.startUrl = msg.startUrl;
         if (msg.ipCheckUrl) launchOpts.ipCheckUrl = msg.ipCheckUrl;
+        for (const key of ['hGap', 'vGap', 'screenWidth', 'screenHeight', 'availLeft', 'availTop']) {
+          if (msg[key] !== undefined) launchOpts[key] = msg[key];
+        }
         const launched = await this.browserManager.launchAccount(saved.id, launchOpts);
         results.push({
           accountId: saved.id,
           email: saved.email,
           probe: launched.probe,
           navError: launched.navError,
-          url: launched.url
+          url: launched.url,
+          slotIndex: launched.slotIndex,
+          bounds: launched.bounds
         });
       } catch (err) {
         errors.push({ email: item.email, error: err.message });

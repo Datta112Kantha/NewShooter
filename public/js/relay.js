@@ -474,7 +474,13 @@
           C.showToast('Launching', `Starting isolated browser for ${acc.email}...`);
           const r = await C.apiJson(`/api/accounts/${encodeURIComponent(acc.id)}/launch`, {
             method: 'POST',
-            body: JSON.stringify({ headless: false })
+            body: JSON.stringify({
+              headless: false,
+              screenWidth: window.screen?.availWidth || 1440,
+              screenHeight: window.screen?.availHeight || 900,
+              availLeft: Number(window.screen?.availLeft || 0),
+              availTop: Number(window.screen?.availTop || 0)
+            })
           });
           state.accounts = r.accounts || [];
           renderAccountsTable();

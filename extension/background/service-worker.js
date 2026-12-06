@@ -21,9 +21,10 @@
  * ============================================================================
  */
 
-importScripts('../lib/totp.js', '../lib/verification.js', '../lib/automation-settings.js');
+importScripts('../lib/totp.js', '../lib/verification.js', '../lib/automation-settings.js', '../lib/window-layout.js');
 
 const DEFAULT_WS_URL = 'ws://127.0.0.1:8080';
+const DEFAULT_STAGGER_ZOOM = 0.7;
 
 let ws = null;
 let currentWsUrl = '';
@@ -35,6 +36,56 @@ const authRetryCounts = new Map();
 const pendingQueueTimers = new Set();
 const pendingWsRequests = new Map();
 const wsOpenWaiters = [];
+const scheduledZoomTabs = new Set();
+
+function scheduleInitialTabZoom(tabId, zoomFactor = DEFAULT_STAGGER_ZOOM, { waitForNonBootstrap = false } = {}) {
+  const numericTabId = Number(tabId);
+  const factor = Number(zoomFactor);
+  if (!Number.isInteger(numericTabId) || numericTabId <= 0) return;
+  if (!Number.isFinite(factor) || factor < 0.25 || factor > 3) return;
+  if (scheduledZoomTabs.has(numericTabId)) return;
+
+  scheduledZoomTabs.add(numericTabId);
+
+  const applyZoom = () => {
+    try {
+      Promise.resolve(chrome.tabs?.setZoomSettings?.(numericTabId, { scope: 'per-tab' }))
+        .catch(() => { })
+        .then(() => Promise.resolve(chrome.tabs?.setZoom?.(numericTabId, factor)).catch(() => { }));
+    } catch { }
+  };
+
+  if (!waitForNonBootstrap) {
+    applyZoom();
+  }
+
+  let cleaned = false;
+  let timeoutId = null;
+
+  const onCompleted = (details) => {
+    if (details.tabId !== numericTabId || details.frameId !== 0) return;
+    if (waitForNonBootstrap && String(details.url || '').includes('/rpa-bootstrap')) return;
+    applyZoom();
+    cleanup();
+  };
+
+  const onRemoved = (removedTabId) => {
+    if (removedTabId === numericTabId) cleanup();
+  };
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (timeoutId) clearTimeout(timeoutId);
+    chrome.webNavigation?.onCompleted?.removeListener(onCompleted);
+    chrome.tabs?.onRemoved?.removeListener(onRemoved);
+    scheduledZoomTabs.delete(numericTabId);
+  };
+
+  chrome.webNavigation?.onCompleted?.addListener(onCompleted);
+  chrome.tabs?.onRemoved?.addListener(onRemoved);
+  timeoutId = setTimeout(cleanup, 25000);
+}
 
 function parseStandaloneProxy(raw) {
   let trimmed = String(raw || '').trim().replace(/^proxy[:=]/i, '');
@@ -181,13 +232,20 @@ async function setSession(obj) {
   return chrome.storage.local.set(obj);
 }
 
-async function extractRpaParamsFromUrl(urlStr) {
+async function extractRpaParamsFromUrl(urlStr, tabId) {
   if (!urlStr) return false;
   try {
     const u = new URL(urlStr);
     const acc = u.searchParams.get('rpa_account');
     const em = u.searchParams.get('rpa_email');
     const rpaWs = u.searchParams.get('rpa_ws');
+    const rpaZoomRaw = u.searchParams.get('rpa_zoom');
+    if (tabId != null && rpaZoomRaw !== null && rpaZoomRaw !== '') {
+      const rpaZoom = Number(rpaZoomRaw);
+      if (Number.isFinite(rpaZoom) && rpaZoom >= 0.25 && rpaZoom <= 3) {
+        scheduleInitialTabZoom(tabId, rpaZoom, { waitForNonBootstrap: u.pathname === '/rpa-bootstrap' });
+      }
+    }
     const update = {};
     if (acc) update.rpa_account = acc;
     if (em) update.rpa_email = em;
@@ -222,7 +280,7 @@ async function initState() {
   const tabs = await chrome.tabs.query({}).catch(() => []);
   let discovered = false;
   for (const t of tabs) {
-    if (await extractRpaParamsFromUrl(t.url)) discovered = true;
+    if (await extractRpaParamsFromUrl(t.url, t.id)) discovered = true;
   }
   if (!discovered) connectWebSocket();
 }
@@ -326,7 +384,7 @@ chrome.debugger?.onDetach?.addListener(async (source) => {
 // ── URL Bootstrap Detection (?rpa_account=...&rpa_email=...&rpa_ws=...) ──────
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   const urlStr = changeInfo.url || tab?.url;
-  if (urlStr) await extractRpaParamsFromUrl(urlStr);
+  if (urlStr) await extractRpaParamsFromUrl(urlStr, tabId);
 });
 
 // ── WebSocket Connection & Controller Bridge ─────────────────────────────────
@@ -786,41 +844,107 @@ function getProviderLoginUrl(provider) {
 }
 
 // ── Tiled Grid Window Opener & Tab Controls ──────────────────────────────────
-async function openTabsGrid({ count, provider = 'gmail', accounts = [], hGap = 15, vGap = 15, hVal, vVal, stagger = true, layout, screenWidth, screenHeight, startUrls = [], baseX = 36, baseY = 50 }) {
+async function getLastMailWindowAnchor() {
+  const [allWindows, ses] = await Promise.all([
+    chrome.windows.getAll({ populate: true }).catch(() => []),
+    getSession(['pendingLogins'])
+  ]);
+  const pending = ses.pendingLogins || {};
+  const popupUrl = chrome.runtime.getURL('popup/popup.html');
+
+  const matching = allWindows
+    .filter((win) => {
+      if (!win || (win.type && win.type !== 'normal')) return false;
+      const tabs = win.tabs || [];
+      if (tabs.some((t) => {
+        const u = t.pendingUrl || t.url || '';
+        return u.startsWith(popupUrl) || u.includes('popup/popup.html');
+      })) {
+        return false;
+      }
+      return tabs.some((t) => {
+        const u = t.pendingUrl || t.url || '';
+        return MAIL_AND_LOGIN_URL_REGEX.test(u) || Boolean(pending[t.id]);
+      });
+    })
+    .sort((a, b) => (Number(a.id || 0) - Number(b.id || 0)));
+
+  if (matching.length === 0) return null;
+  const last = matching[matching.length - 1];
+  return { left: last.left, top: last.top, count: matching.length };
+}
+
+async function openTabsGrid({
+  count,
+  provider = 'gmail',
+  accounts = [],
+  hGap = 20,
+  vGap = 20,
+  hVal,
+  vVal,
+  stagger = true,
+  layout,
+  screenWidth,
+  screenHeight,
+  availLeft = 0,
+  availTop = 0,
+  startUrls = [],
+  baseX = 36,
+  baseY = 50,
+  slotOffset,
+  anchorToExisting = true,
+  zoomFactor = DEFAULT_STAGGER_ZOOM
+}) {
   const n = Math.max(1, Math.min(20, Number(count || 1)));
+  const isStagger = (layout === 'tile' || layout === 'grid' || stagger === false) ? false : Boolean(stagger || layout === 'stagger');
+
   const hPercent = Math.max(10, Math.min(100, Number(hVal ?? hGap ?? 20)));
   const vPercent = Math.max(10, Math.min(100, Number(vVal ?? vGap ?? 20)));
   const gapX = Math.max(0, Math.round(Number(hGap ?? 15) * 0.4));
   const gapY = Math.max(0, Math.round(Number(vGap ?? 15) * 0.4));
   const cols = Math.ceil(Math.sqrt(n));
-  const rows = Math.ceil(n / cols);
-  // Default to conservative 800x600 when screen bounds are unknown so bounds stay >50% visible even on headless displays
-  const availW = Math.max(640, Number(screenWidth || 800));
-  const availH = Math.max(520, Number(screenHeight || 600));
+  // Default to conservative 800x600 when screen bounds are unknown in tile mode so bounds stay >50% visible even on headless displays
+  const tileAvailW = Math.max(640, Number(screenWidth || 800));
+  const tileAvailH = Math.max(520, Number(screenHeight || 600));
+  const tileW = Math.max(240, Math.min(tileAvailW, Math.round(tileAvailW * (hPercent / 100))));
+  const tileH = Math.max(240, Math.min(tileAvailH, Math.round(tileAvailH * (vPercent / 100))));
 
-  // Map H and V sliders to proportional screen percentage dimensions (e.g. width = Math.round(availW * (hVal/100)), height = Math.round(availH * (vVal/100)))
-  const w = Math.max(240, Math.min(availW, Math.round(availW * (hPercent / 100))));
-  const h = Math.max(240, Math.min(availH, Math.round(availH * (vPercent / 100))));
-  const isStagger = (layout === 'tile' || layout === 'grid' || stagger === false) ? false : Boolean(stagger || layout === 'stagger');
+  const hasExplicitSlotOffset = slotOffset !== null && slotOffset !== undefined && slotOffset !== '' && Number.isFinite(Number(slotOffset));
+  const slotStart = hasExplicitSlotOffset ? Number(slotOffset) : 0;
+  const anchor = (isStagger && anchorToExisting && (!hasExplicitSlotOffset || slotStart === 0))
+    ? await getLastMailWindowAnchor()
+    : null;
+
   const opened = [];
 
   for (let i = 0; i < n; i++) {
-    let left, top;
+    let left, top, w, h;
     if (isStagger) {
-      // Diagonal staggered positioning: left = startX + i * 36, top = startY + i * 36
-      // Ensure start coordinates sit below OS menu/task bars (>=48px) to prevent OS clamping
-      const startX = Math.max(0, Number(baseX ?? 36));
-      const startY = Math.max(48, Number(baseY ?? 50));
-      const maxL = Math.max(0, availW - Math.ceil(w * 0.5));
-      const maxT = Math.max(0, availH - Math.ceil(h * 0.5));
-      left = Math.max(0, Math.min(maxL, startX + i * 36));
-      top = Math.max(0, Math.min(maxT, startY + i * 36));
+      const bounds = self.WindowLayout.computeStaggerWindowBounds({
+        ...(anchor ? { anchorLeft: anchor.left, anchorTop: anchor.top, slotIndex: i } : { slotIndex: slotStart + i }),
+        availLeft,
+        availTop,
+        screenWidth,
+        screenHeight,
+        hVal,
+        vVal,
+        hGap,
+        vGap,
+        baseX,
+        baseY
+      });
+      left = bounds.left;
+      top = bounds.top;
+      w = bounds.width;
+      h = bounds.height;
     } else {
       // Tiled grid positioning
+      w = tileW;
+      h = tileH;
       const col = i % cols;
       const row = Math.floor(i / cols);
-      left = Math.max(0, Math.min(Math.max(0, availW - Math.ceil(w * 0.65)), col * (w + gapX)));
-      top = Math.max(0, Math.min(Math.max(0, availH - Math.ceil(h * 0.65)), row * (h + gapY)));
+      left = Math.max(0, Math.min(Math.max(0, tileAvailW - Math.ceil(w * 0.65)), col * (w + gapX)));
+      top = Math.max(0, Math.min(Math.max(0, tileAvailH - Math.ceil(h * 0.65)), row * (h + gapY)));
     }
     const acc = accounts[i] || null;
     const targetProvider = acc?.provider || provider;
@@ -848,6 +972,9 @@ async function openTabsGrid({ count, provider = 'gmail', accounts = [], hGap = 1
       const pending = ses.pendingLogins || {};
       pending[tabId] = acc;
       await setSession({ pendingLogins: pending });
+    }
+    if (isStagger && tabId && zoomFactor !== false && zoomFactor !== null && zoomFactor !== '' && Number.isFinite(Number(zoomFactor))) {
+      scheduleInitialTabZoom(tabId, Number(zoomFactor));
     }
     opened.push({ windowId: win.id, tabId, left, top, width: w, height: h });
   }
@@ -939,19 +1066,28 @@ async function processLoginQueueTick() {
       if (acc.proxy) {
         await applyStandaloneProxy(acc.proxy).catch(() => { });
       }
-      if (item.targetTabId) {
+      const existingTab = item.targetTabId
+        ? await chrome.tabs.get(item.targetTabId).catch(() => null)
+        : null;
+      if (existingTab) {
         const pending = ses.pendingLogins || {};
-        pending[item.targetTabId] = acc;
+        pending[existingTab.id] = acc;
         await setSession({ pendingLogins: pending });
-        await chrome.tabs.update(item.targetTabId, { url: getProviderLoginUrl(acc.provider || 'gmail') }).catch(() => { });
+        await chrome.tabs.update(existingTab.id, { url: getProviderLoginUrl(acc.provider || 'gmail') }).catch(() => { });
       } else {
         await openTabsGrid({
           count: 1,
           provider: acc.provider || 'gmail',
           stagger: true,
+          anchorToExisting: true,
+          slotOffset: item.staggerSlot || 0,
           accounts: [acc],
           hGap: q.hGap,
-          vGap: q.vGap
+          vGap: q.vGap,
+          screenWidth: q.screenWidth,
+          screenHeight: q.screenHeight,
+          availLeft: q.availLeft,
+          availTop: q.availTop
         });
       }
     }
@@ -971,22 +1107,58 @@ async function processLoginQueueTick() {
   }
 }
 
-async function startLoginQueue({ accounts = [], gapSec = 4, assignExistingTabs = false, hGap = 15, vGap = 15 }) {
+async function startLoginQueue({
+  accounts = [],
+  gapSec = 4,
+  assignExistingTabs = true,
+  hGap = 20,
+  vGap = 20,
+  screenWidth,
+  screenHeight,
+  availLeft = 0,
+  availTop = 0
+}) {
   for (const t of pendingQueueTimers) clearTimeout(t);
   pendingQueueTimers.clear();
   if (!Array.isArray(accounts) || accounts.length === 0) return { queued: 0 };
 
-  let targetTabs = [];
-  if (assignExistingTabs) {
+  let availableLoginTabs = [];
+  if (assignExistingTabs !== false) {
     const allTabs = await chrome.tabs.query({});
-    targetTabs = allTabs.filter((t) =>
-      /accounts\.google\.com|login\.live\.com|login\.microsoftonline\.com|login\.yahoo\.com|about:blank/i.test(t.url || '')
-    );
+    const popupUrl = chrome.runtime.getURL('popup/popup.html');
+    availableLoginTabs = allTabs.filter((t) => {
+      const u = t.pendingUrl || t.url || '';
+      if (!u || u.startsWith(popupUrl) || u.includes('popup/popup.html')) return false;
+      if (WEBMAIL_PAGE_URL_REGEX.test(u)) return false;
+      return LOGIN_PAGE_URL_REGEX.test(u) || /^about:blank$/i.test(u);
+    });
+  }
+
+  const reusedTabs = availableLoginTabs.slice(0, accounts.length);
+  const reusedCount = reusedTabs.length;
+  let preOpened = [];
+  if (accounts.length > reusedCount) {
+    const missing = accounts.slice(reusedCount);
+    preOpened = await openTabsGrid({
+      count: missing.length,
+      provider: missing[0]?.provider || 'gmail',
+      accounts: [],
+      startUrls: missing.map((a) => getProviderLoginUrl(a.provider || 'gmail')),
+      hGap,
+      vGap,
+      stagger: true,
+      anchorToExisting: true,
+      screenWidth,
+      screenHeight,
+      availLeft,
+      availTop
+    });
   }
 
   const items = accounts.map((acc, idx) => ({
     account: acc,
-    targetTabId: assignExistingTabs && targetTabs[idx] ? targetTabs[idx].id : null
+    targetTabId: idx < reusedCount ? reusedTabs[idx].id : (preOpened[idx - reusedCount]?.tabId || null),
+    staggerSlot: idx
   }));
 
   await setSession({
@@ -995,7 +1167,11 @@ async function startLoginQueue({ accounts = [], gapSec = 4, assignExistingTabs =
       gapMs: Math.max(1000, Number(gapSec || 4) * 1000),
       nextAt: Date.now(),
       hGap,
-      vGap
+      vGap,
+      screenWidth,
+      screenHeight,
+      availLeft,
+      availTop
     }
   });
   await processLoginQueueTick();
@@ -1503,16 +1679,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               left = Math.max(0, Math.min(availW - w, col * w));
               top = Math.max(0, Math.min(availH - h, row * h));
             } else {
-              // Diagonal staggered positioning: left = baseX + winSlot * 36, top = baseY + winSlot * 36
-              // Ensure start coordinates sit below OS menu/task bars (>=48px) to prevent OS clamping
-              const baseX = Math.max(0, Number(msg.baseX ?? 36));
-              const baseY = Math.max(48, Number(msg.baseY ?? 50));
-              w = Math.max(480, Math.min(availW - 100, Math.round(availW * 0.45)));
-              h = Math.max(320, Math.min(availH - 100, Math.round(availH * 0.55)));
-              const maxL = Math.max(100, availW - Math.ceil(w * 0.5));
-              const maxT = Math.max(100, availH - Math.ceil(h * 0.5));
-              left = (baseX + winSlot * 36) % maxL;
-              top = (baseY + winSlot * 36) % maxT;
+              const bounds = self.WindowLayout.computeStaggerWindowBounds({
+                slotIndex: winSlot,
+                availLeft: msg.availLeft,
+                availTop: msg.availTop,
+                screenWidth: msg.screenWidth,
+                screenHeight: msg.screenHeight,
+                hVal: msg.hVal,
+                vVal: msg.vVal,
+                hGap: msg.hGap,
+                vGap: msg.vGap,
+                baseX: msg.baseX,
+                baseY: msg.baseY
+              });
+              left = bounds.left;
+              top = bounds.top;
+              w = bounds.width;
+              h = bounds.height;
             }
 
             if (item.winState && item.winState !== 'normal') {
@@ -1626,9 +1809,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const res = await startLoginQueue({
           accounts: msg.accounts,
           gapSec: msg.gapSec,
-          assignExistingTabs: Boolean(msg.assignExistingTabs),
+          assignExistingTabs: msg.assignExistingTabs !== false,
           hGap: msg.hGap,
-          vGap: msg.vGap
+          vGap: msg.vGap,
+          screenWidth: msg.screenWidth,
+          screenHeight: msg.screenHeight,
+          availLeft: msg.availLeft,
+          availTop: msg.availTop
         });
         return sendResponse({ ok: true, ...res });
       }
@@ -1651,7 +1838,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           headless: msg.headless,
           startUrl: msg.startUrl,
           ipCheckUrl: msg.ipCheckUrl,
-          wsUrl: msg.wsUrl
+          wsUrl: msg.wsUrl,
+          hGap: msg.hGap,
+          vGap: msg.vGap,
+          screenWidth: msg.screenWidth,
+          screenHeight: msg.screenHeight,
+          availLeft: msg.availLeft,
+          availTop: msg.availTop
         }, timeoutMs);
         return sendResponse(res);
       }
