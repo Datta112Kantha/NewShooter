@@ -88,19 +88,19 @@
     let newMailBtn = await DOM.waitForElement(composeSelectors, 1500);
     if (newMailBtn) {
       const btn = newMailBtn.closest('button') || newMailBtn;
-      await DOM.cdpClickElement(btn);
+      DOM.simulateClick(btn);
       if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
     }
 
     // 3. Fallback a) Navigation launcher / side pane
     const navBtn = document.querySelector('button[aria-label*="Navigation" i], button[aria-label*="App launcher" i], button[aria-label*="Side pane" i], button[aria-label*="Show navigation" i]');
     if (navBtn) {
-      await DOM.cdpClickElement(navBtn);
+      DOM.simulateClick(navBtn);
       await DOM.sleep(300);
       newMailBtn = await DOM.waitForElement(composeSelectors, 2500);
       if (newMailBtn) {
         const btn = newMailBtn.closest('button') || newMailBtn;
-        await DOM.cdpClickElement(btn);
+        DOM.simulateClick(btn);
         if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
       }
     }
@@ -109,7 +109,7 @@
     const compactIcon = await DOM.waitForElement('button[aria-label*="New" i]:not([aria-label*="folder" i]), [data-icon-name="MailAdd"], button i[data-icon-name="ComposeRegular"], [data-testid="fluent-icon-mail-add"]', 2000);
     if (compactIcon) {
       const btn = compactIcon.closest('button') || compactIcon;
-      await DOM.cdpClickElement(btn);
+      DOM.simulateClick(btn);
       if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
     }
 
@@ -120,15 +120,36 @@
     return false;
   }
 
+  async function resolveTemplateWithSyncedTags(recipientEmail, payload) {
+    const subject = payload.subject ?? '';
+    const body = payload.body ?? '';
+    if (payload.tagsResolved || !TAGS) return { subject, body };
+    let customTags = payload.customTags || {};
+    let tagCounters = payload.tagCounters || {};
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: 'GET_CUSTOM_TAGS' });
+      if (resp?.ok) {
+        customTags = { ...(resp.customTags || {}), ...customTags };
+        tagCounters = { ...(resp.tagCounters || {}), ...tagCounters };
+      }
+    } catch { }
+    const resolved = TAGS.processTags(recipientEmail, { subject, body }, { customTags, tagCounters, senderName: payload.senderName || '' });
+    try { chrome.runtime.sendMessage({ action: 'SAVE_TAG_COUNTERS', tagCounters }).catch(() => { }); } catch { }
+    return resolved;
+  }
+
   async function executeSend(payload) {
     abortFlag = false;
-    const { taskId, recipientEmail, subject, body, attachments = [] } = payload;
-    const resolved = TAGS ? TAGS.processTags(recipientEmail, { subject, body }) : { subject, body };
+    const { taskId, recipientEmail, attachments = [] } = payload;
+    const resolved = await resolveTemplateWithSyncedTags(recipientEmail, payload);
 
     const report = (status, step, errorMessage) => {
       chrome.runtime.sendMessage({
         action: 'TASK_STATUS_UPDATE',
         taskId,
+        tabKey: payload.tabKey,
+        clientId: payload.clientId,
+        accountId: payload.accountId,
         email: extractEmailFromDom() || payload.accountId,
         status,
         step,
@@ -140,17 +161,20 @@
       const composeOpened = await openOutlookCompose();
       if (!composeOpened) throw new Error('Outlook New mail button not found');
 
-      if (abortFlag) return report('ABORTED', 'Aborted');
+      if (abortFlag) {
+        report('ABORTED', 'Aborted');
+        return { ok: false, aborted: true };
+      }
 
       const toField = await DOM.waitForElement('div[aria-label="To"][contenteditable="true"], input[aria-label="To"]', 8000);
       if (!toField) throw new Error('Outlook To input not found');
-      await DOM.typeOrganic(toField, recipientEmail, { useCdp: true });
-      toField.focus();
-      await chrome.runtime.sendMessage({ action: 'CDP_ENTER' }).catch(() => {});
+      await DOM.typeOrganic(toField, recipientEmail, { useCdp: false, fast: true });
+      await DOM.sleep(100);
+      DOM.pressEnter(toField);
 
       const subjField = await DOM.waitForElement('input[aria-label="Add a subject"], input[placeholder="Add a subject"]', 6000);
       if (!subjField) throw new Error('Outlook subject input not found');
-      await DOM.typeOrganic(subjField, resolved.subject, { useCdp: true });
+      await DOM.typeOrganic(subjField, resolved.subject, { useCdp: false, fast: true });
 
       const bodyField = await DOM.waitForElement('div[aria-label="Message body, press Alt+F10 to exit"], div[role="textbox"][contenteditable="true"]', 6000);
       if (!bodyField) throw new Error('Outlook message body not found');
@@ -166,19 +190,25 @@
         }
       }
 
-      if (abortFlag) return report('ABORTED', 'Aborted');
+      if (abortFlag) {
+        report('ABORTED', 'Aborted');
+        return { ok: false, aborted: true };
+      }
 
       const sendBtn = await DOM.waitForElement('button[aria-label="Send"], button[title="Send"]', 6000);
       if (!sendBtn) throw new Error('Outlook Send button not found');
-      await DOM.cdpClickElement(sendBtn);
+      DOM.simulateClick(sendBtn);
       await DOM.sleep(1000);
       const folders = scrapeFolderCounts();
       if (folders.isBlocked) {
-        return report('BLOCKED', 'Send Limit Reached', 'Outlook daily sending limit reached');
+        report('BLOCKED', 'Send Limit Reached', 'Outlook daily sending limit reached');
+        return { ok: false, error: 'Outlook daily sending limit reached' };
       }
       report('SENT', 'Completed');
+      return { ok: true };
     } catch (err) {
       report('FAILED', 'Error', err.message);
+      return { ok: false, error: err.message };
     }
   }
 
@@ -190,9 +220,11 @@
     root.id = 'ns-relay-sidebar';
     Object.assign(root.style, {
       position: 'fixed',
-      left: '14px',
-      bottom: '16px',
-      width: '264px',
+      left: '8px',
+      bottom: '8px',
+      width: 'clamp(160px, 38vw, 224px)',
+      maxHeight: '82vh',
+      overflowY: 'auto',
       background: '#18181b',
       color: '#e4e4e7',
       border: '1px solid #3f3f46',
@@ -200,8 +232,7 @@
       boxShadow: '0 14px 36px rgba(0,0,0,0.45)',
       fontFamily: 'system-ui, -apple-system, sans-serif',
       fontSize: '12px',
-      zIndex: '2147483000',
-      overflow: 'hidden'
+      zIndex: '2147483000'
     });
 
     const header = document.createElement('div');
@@ -299,7 +330,7 @@
     root.append(header, bodyWrap);
 
     const STORAGE_KEY = 'ns_sidebar_collapsed';
-    let collapsed = true;
+    let collapsed = false;
     try {
       const saved = sessionStorage.getItem(STORAGE_KEY);
       if (saved !== null) {
@@ -342,21 +373,30 @@
       abortFlag = false;
       startBtn.textContent = 'Stop';
       startBtn.style.background = '#dc2626';
+      let sentCount = 0;
+      let failedCount = 0;
+      let lastError = '';
       for (let i = 0; i < recipients.length; i++) {
         if (abortFlag) break;
         statusLine.textContent = `Sending ${i + 1}/${recipients.length}`;
-        await executeSend({
+        const res = await executeSend({
           taskId: `local_${Date.now()}_${i}`,
           recipientEmail: recipients[i],
           subject: subjIn.value,
           body: msgArea.value
         });
-        await DOM.sleep(1500);
+        if (res?.ok) sentCount += 1;
+        else if (!res?.aborted) {
+          failedCount += 1;
+          lastError = res?.error || 'Send failed';
+          statusLine.textContent = `Err: ${lastError}`;
+        }
+        if (i < recipients.length - 1 && !abortFlag) await DOM.sleep(1500);
       }
       localRunning = false;
       startBtn.textContent = 'Start';
       startBtn.style.background = '#16a34a';
-      if (!abortFlag) statusLine.textContent = `Done (${recipients.length})`;
+      if (!abortFlag) statusLine.textContent = failedCount === 0 ? `Done (${sentCount})` : `Failed: ${lastError}`;
     });
 
     document.body.appendChild(root);

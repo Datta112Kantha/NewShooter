@@ -1,8 +1,17 @@
 (function (root) {
   'use strict';
 
-  const DEFAULT_STAGGER_STEP_X = 36;
-  const DEFAULT_STAGGER_STEP_Y = 36;
+  // Original extension parity (relay-extension-original/script/manage.js):
+  // - Fixed compact 500x400 window size (0.7 zoom)
+  // - H / V sliders represent pixel cascade gaps (10px..100px, default 10px)
+  // - Step per window: dx = 5 + hGap (15px default), dy = 10 + vGap (20px default)
+  // - Anchors directly from user's window { left, top } without clamping up to (36, 50)
+  const DEFAULT_H_GAP = 10;
+  const DEFAULT_V_GAP = 10;
+  const DEFAULT_STAGGER_STEP_X = 5 + DEFAULT_H_GAP; // 15px
+  const DEFAULT_STAGGER_STEP_Y = 10 + DEFAULT_V_GAP; // 20px
+  const DEFAULT_WINDOW_WIDTH = 500;
+  const DEFAULT_WINDOW_HEIGHT = 400;
   const MIN_STAGGER_WIDTH = 500;
   const MIN_STAGGER_HEIGHT = 400;
   const MIN_MENU_BAR_TOP = 48;
@@ -17,20 +26,21 @@
     slotIndex = 0,
     anchorLeft,
     anchorTop,
+    includeAnchorAtSlotZero = false,
     availLeft = 0,
     availTop = 0,
     screenWidth = 1440,
     screenHeight = 900,
     hVal,
     vVal,
-    hGap = 20,
-    vGap = 20,
+    hGap,
+    vGap,
     windowWidth,
     windowHeight,
-    stepX = DEFAULT_STAGGER_STEP_X,
-    stepY = DEFAULT_STAGGER_STEP_Y,
+    stepX,
+    stepY,
     baseX = 36,
-    baseY = 50
+    baseY = 48
   } = {}) {
     const originLeftNum = toFiniteNumber(availLeft);
     const originTopNum = toFiniteNumber(availTop);
@@ -39,34 +49,30 @@
 
     const swNum = toFiniteNumber(screenWidth);
     const shNum = toFiniteNumber(screenHeight);
-    const availW = Math.max(640, Number.isFinite(swNum) && swNum > 0 ? swNum : 1440);
-    const availH = Math.max(520, Number.isFinite(shNum) && shNum > 0 ? shNum : 900);
+    const availW = Math.max(500, Number.isFinite(swNum) && swNum > 0 ? swNum : 1440);
+    const availH = Math.max(400, Number.isFinite(shNum) && shNum > 0 ? shNum : 900);
 
-    const hRaw = toFiniteNumber(hVal ?? hGap ?? 20);
-    const vRaw = toFiniteNumber(vVal ?? vGap ?? 20);
-    const hPercent = Math.max(10, Math.min(100, Number.isFinite(hRaw) ? hRaw : 20));
-    const vPercent = Math.max(10, Math.min(100, Number.isFinite(vRaw) ? vRaw : 20));
+    const hRaw = toFiniteNumber(hVal ?? hGap);
+    const vRaw = toFiniteNumber(vVal ?? vGap);
+    const hPx = Math.max(0, Math.min(200, Number.isFinite(hRaw) ? hRaw : DEFAULT_H_GAP));
+    const vPx = Math.max(0, Math.min(200, Number.isFinite(vRaw) ? vRaw : DEFAULT_V_GAP));
 
     const explicitW = toFiniteNumber(windowWidth);
     const explicitH = toFiniteNumber(windowHeight);
-    const rawW = Number.isFinite(explicitW) ? Math.round(explicitW) : Math.round(availW * (hPercent / 100));
-    const rawH = Number.isFinite(explicitH) ? Math.round(explicitH) : Math.round(availH * (vPercent / 100));
-
-    const w = Math.max(MIN_STAGGER_WIDTH, Math.min(availW, rawW));
-    const h = Math.max(MIN_STAGGER_HEIGHT, Math.min(availH, rawH));
+    const w = Number.isFinite(explicitW)
+      ? Math.max(MIN_STAGGER_WIDTH, Math.min(availW, Math.round(explicitW)))
+      : Math.min(availW, DEFAULT_WINDOW_WIDTH);
+    const h = Number.isFinite(explicitH)
+      ? Math.max(MIN_STAGGER_HEIGHT, Math.min(availH, Math.round(explicitH)))
+      : Math.min(availH, DEFAULT_WINDOW_HEIGHT);
 
     const dxRaw = toFiniteNumber(stepX);
     const dyRaw = toFiniteNumber(stepY);
-    const dx = Math.max(1, Math.round(Number.isFinite(dxRaw) && dxRaw > 0 ? dxRaw : DEFAULT_STAGGER_STEP_X));
-    const dy = Math.max(1, Math.round(Number.isFinite(dyRaw) && dyRaw > 0 ? dyRaw : DEFAULT_STAGGER_STEP_Y));
+    const dx = Math.max(1, Math.round(Number.isFinite(dxRaw) && dxRaw > 0 ? dxRaw : (5 + hPx)));
+    const dy = Math.max(1, Math.round(Number.isFinite(dyRaw) && dyRaw > 0 ? dyRaw : (10 + vPx)));
 
-    const bxRaw = toFiniteNumber(baseX);
-    const byRaw = toFiniteNumber(baseY);
-    const minLeft = originLeft + Math.max(0, Math.round(Number.isFinite(bxRaw) ? bxRaw : 36));
-    const minTop = Math.max(originTop + MIN_MENU_BAR_TOP, originTop + Math.round(Number.isFinite(byRaw) ? byRaw : 50));
-
-    const maxLeft = Math.max(minLeft, originLeft + availW - w);
-    const maxTop = Math.max(minTop, originTop + availH - h);
+    const maxLeft = Math.max(originLeft, originLeft + availW - w);
+    const maxTop = Math.max(originTop, originTop + availH - h);
 
     const slotRaw = toFiniteNumber(slotIndex);
     const slot = Math.max(0, Math.floor(Number.isFinite(slotRaw) ? slotRaw : 0));
@@ -75,42 +81,66 @@
     const anchorTNum = toFiniteNumber(anchorTop);
     const hasAnchor = Number.isFinite(anchorLNum) && Number.isFinite(anchorTNum);
 
-    const stepsPerCol = Math.max(1, Math.floor((maxTop - minTop) / dy) + 1);
-    const colShift = Math.max(dx * 3, Math.round(w * 0.35));
-    const spanX = Math.max(1, maxLeft - minLeft + 1);
+    const colShift = Math.max(dx * 4, Math.round(w * 0.25));
+    const spanX = Math.max(1, maxLeft - originLeft + 1);
 
     if (hasAnchor) {
-      const startL = Math.max(minLeft, Math.min(maxLeft, Math.round(anchorLNum)));
-      const startT = Math.max(minTop, Math.min(maxTop, Math.round(anchorTNum)));
-      const nextL = startL + (slot + 1) * dx;
-      const nextT = startT + (slot + 1) * dy;
+      // Honor user's exact anchor position within the monitor's usable work area
+      // (no forced jump up to minLeft=36 / minTop=50).
+      const startL = Math.max(originLeft, Math.min(maxLeft, Math.round(anchorLNum)));
+      const startT = Math.max(originTop, Math.min(maxTop, Math.round(anchorTNum)));
+      const stepNum = includeAnchorAtSlotZero ? slot : (slot + 1);
+      const nextL = startL + stepNum * dx;
+      const nextT = startT + stepNum * dy;
+
       if (nextL <= maxLeft && nextT <= maxTop) {
         return { left: nextL, top: nextT, width: w, height: h };
       }
-      const approxAnchorSteps = Math.max(0, Math.round((startT - minTop) / dy));
-      const totalSlot = approxAnchorSteps + slot + 1;
-      const colIdx = Math.floor(totalSlot / stepsPerCol);
-      const rowIdx = totalSlot % stepsPerCol;
-      const wrappedLeft = minLeft + ((colIdx * colShift + rowIdx * dx) % spanX);
-      const wrappedTop = Math.min(maxTop, minTop + rowIdx * dy);
+
+      // Smooth anchor-relative column wrap: shift right relative to startL instead of
+      // teleporting back to the left edge of the monitor.
+      const colTopOrigin = (maxTop - startT) >= dy * 2 ? startT : originTop;
+      const stepsPerCol = Math.max(1, Math.floor((maxTop - colTopOrigin) / dy) + 1);
+      const colIdx = Math.floor(stepNum / stepsPerCol);
+      const rowIdx = stepNum % stepsPerCol;
+      const rawWrapL = startL + colIdx * colShift + rowIdx * dx;
+      const wrappedLeft = rawWrapL <= maxLeft
+        ? rawWrapL
+        : originLeft + (((rawWrapL - originLeft) % spanX) + spanX) % spanX;
+      const wrappedTop = Math.min(maxTop, colTopOrigin + rowIdx * dy);
       return { left: Math.round(wrappedLeft), top: Math.round(wrappedTop), width: w, height: h };
     }
 
+    // No existing anchor: start cleanly below the OS menu bar
+    const bxRaw = toFiniteNumber(baseX);
+    const byRaw = toFiniteNumber(baseY);
+    const minLeft = originLeft + Math.max(0, Math.round(Number.isFinite(bxRaw) ? bxRaw : 36));
+    const minTop = Math.max(originTop + MIN_MENU_BAR_TOP, originTop + Math.round(Number.isFinite(byRaw) ? byRaw : 48));
+    const unanchoredMaxLeft = Math.max(minLeft, maxLeft);
+    const unanchoredMaxTop = Math.max(minTop, maxTop);
+
     const rawLeft = minLeft + slot * dx;
     const rawTop = minTop + slot * dy;
-    if (rawLeft <= maxLeft && rawTop <= maxTop) {
+    if (rawLeft <= unanchoredMaxLeft && rawTop <= unanchoredMaxTop) {
       return { left: rawLeft, top: rawTop, width: w, height: h };
     }
+
+    const stepsPerCol = Math.max(1, Math.floor((unanchoredMaxTop - minTop) / dy) + 1);
     const colIdx = Math.floor(slot / stepsPerCol);
     const rowIdx = slot % stepsPerCol;
-    const wrappedLeft = minLeft + ((colIdx * colShift + rowIdx * dx) % spanX);
-    const wrappedTop = Math.min(maxTop, minTop + rowIdx * dy);
+    const unanchoredSpanX = Math.max(1, unanchoredMaxLeft - minLeft + 1);
+    const wrappedLeft = minLeft + ((colIdx * colShift + rowIdx * dx) % unanchoredSpanX);
+    const wrappedTop = Math.min(unanchoredMaxTop, minTop + rowIdx * dy);
     return { left: Math.round(wrappedLeft), top: Math.round(wrappedTop), width: w, height: h };
   }
 
   const api = {
+    DEFAULT_H_GAP,
+    DEFAULT_V_GAP,
     DEFAULT_STAGGER_STEP_X,
     DEFAULT_STAGGER_STEP_Y,
+    DEFAULT_WINDOW_WIDTH,
+    DEFAULT_WINDOW_HEIGHT,
     MIN_STAGGER_WIDTH,
     MIN_STAGGER_HEIGHT,
     MIN_MENU_BAR_TOP,

@@ -95,14 +95,14 @@ test('1. Unit: computeStaggerWindowBounds parity across server/extension and cas
   const srvLayout = require('../src/server/windowLayout');
   const extLayout = require('../extension/lib/window-layout');
 
-  assert.equal(srvLayout.DEFAULT_STAGGER_STEP_X, 36);
-  assert.equal(srvLayout.DEFAULT_STAGGER_STEP_Y, 36);
+  assert.equal(srvLayout.DEFAULT_STAGGER_STEP_X, 15);
+  assert.equal(srvLayout.DEFAULT_STAGGER_STEP_Y, 20);
   assert.equal(srvLayout.MIN_STAGGER_WIDTH, 500);
   assert.equal(srvLayout.MIN_STAGGER_HEIGHT, 400);
   assert.equal(srvLayout.MIN_MENU_BAR_TOP, 48);
 
-  assert.equal(extLayout.DEFAULT_STAGGER_STEP_X, 36);
-  assert.equal(extLayout.DEFAULT_STAGGER_STEP_Y, 36);
+  assert.equal(extLayout.DEFAULT_STAGGER_STEP_X, 15);
+  assert.equal(extLayout.DEFAULT_STAGGER_STEP_Y, 20);
   assert.equal(extLayout.MIN_STAGGER_WIDTH, 500);
   assert.equal(extLayout.MIN_STAGGER_HEIGHT, 400);
   assert.equal(extLayout.MIN_MENU_BAR_TOP, 48);
@@ -114,13 +114,13 @@ test('1. Unit: computeStaggerWindowBounds parity across server/extension and cas
     const s = srvLayout.computeStaggerWindowBounds(opts);
     const e = extLayout.computeStaggerWindowBounds(opts);
     assert.deepEqual(s, e, `Parity mismatch at slotIndex=${slotIndex} (1440x900)`);
-    assert.ok(s.width >= 500, `width >= 500 at slot ${slotIndex}, got ${s.width}`);
-    assert.ok(s.height >= 400, `height >= 400 at slot ${slotIndex}, got ${s.height}`);
+    assert.equal(s.width, 500, `width === 500 at slot ${slotIndex}, got ${s.width}`);
+    assert.equal(s.height, 400, `height === 400 at slot ${slotIndex}, got ${s.height}`);
     assert.ok(s.top >= 48, `top >= 48 at slot ${slotIndex}, got ${s.top}`);
     primaryBounds.push(s);
   }
-  assert.equal(primaryBounds[1].left - primaryBounds[0].left, 36);
-  assert.equal(primaryBounds[1].top - primaryBounds[0].top, 36);
+  assert.equal(primaryBounds[1].left - primaryBounds[0].left, 15);
+  assert.equal(primaryBounds[1].top - primaryBounds[0].top, 20);
   assert.equal(
     new Set(primaryBounds.map((b) => `${b.left},${b.top}`)).size,
     15,
@@ -140,66 +140,86 @@ test('1. Unit: computeStaggerWindowBounds parity across server/extension and cas
     const s = srvLayout.computeStaggerWindowBounds(opts);
     const e = extLayout.computeStaggerWindowBounds(opts);
     assert.deepEqual(s, e, `Parity mismatch at slotIndex=${slotIndex} (multi-monitor)`);
-    assert.ok(s.width >= 500, `multi width >= 500 at slot ${slotIndex}`);
-    assert.ok(s.height >= 400, `multi height >= 400 at slot ${slotIndex}`);
+    assert.equal(s.width, 500, `multi width === 500 at slot ${slotIndex}`);
+    assert.equal(s.height, 400, `multi height === 400 at slot ${slotIndex}`);
     assert.ok(s.left >= 1920 + 36, `multi left >= 1956 at slot ${slotIndex}, got ${s.left}`);
     assert.ok(s.top >= 25 + 48, `multi top >= 73 at slot ${slotIndex}, got ${s.top}`);
     multiBounds.push(s);
   }
-  assert.equal(multiBounds[1].left - multiBounds[0].left, 36);
-  assert.equal(multiBounds[1].top - multiBounds[0].top, 36);
+  assert.equal(multiBounds[1].left - multiBounds[0].left, 15);
+  assert.equal(multiBounds[1].top - multiBounds[0].top, 20);
   assert.equal(
     new Set(multiBounds.map((b) => `${b.left},${b.top}`)).size,
     15,
     `Expected 15 strictly distinct multi-monitor positions, got ${JSON.stringify(multiBounds)}`
   );
 
-  // Percentage sizing above minimums (hGap: 50, vGap: 60 -> 720x540 on 1440x900)
-  const pctSrv = srvLayout.computeStaggerWindowBounds({
+  // Pixel step gaps (hGap: 50 -> dx=55, vGap: 60 -> dy=70) with fixed 500x400 window size
+  const gapSrv0 = srvLayout.computeStaggerWindowBounds({
     slotIndex: 0,
     screenWidth: 1440,
     screenHeight: 900,
     hGap: 50,
     vGap: 60
   });
-  const pctExt = extLayout.computeStaggerWindowBounds({
-    slotIndex: 0,
+  const gapSrv1 = srvLayout.computeStaggerWindowBounds({
+    slotIndex: 1,
     screenWidth: 1440,
     screenHeight: 900,
     hGap: 50,
     vGap: 60
   });
-  assert.deepEqual(pctSrv, pctExt);
-  assert.equal(pctSrv.width, 720);
-  assert.equal(pctSrv.height, 540);
+  const gapExt1 = extLayout.computeStaggerWindowBounds({
+    slotIndex: 1,
+    screenWidth: 1440,
+    screenHeight: 900,
+    hGap: 50,
+    vGap: 60
+  });
+  assert.deepEqual(gapSrv1, gapExt1);
+  assert.equal(gapSrv0.width, 500);
+  assert.equal(gapSrv0.height, 400);
+  assert.equal(gapSrv1.left - gapSrv0.left, 55);
+  assert.equal(gapSrv1.top - gapSrv0.top, 70);
 
-  // anchorLeft / anchorTop advances past anchor and wraps safely (top >= availTop + 48)
-  const stepped = srvLayout.computeStaggerWindowBounds({
+  // Explicit windowWidth/windowHeight still respected when provided
+  const customSize = srvLayout.computeStaggerWindowBounds({
     slotIndex: 0,
-    anchorLeft: 36,
-    anchorTop: 50,
+    screenWidth: 1440,
+    screenHeight: 900,
+    windowWidth: 720,
+    windowHeight: 540
+  });
+  assert.equal(customSize.width, 720);
+  assert.equal(customSize.height, 540);
+
+  // anchorLeft / anchorTop honors exact user anchor without clamping up to (36, 50)
+  const tightAnchored = srvLayout.computeStaggerWindowBounds({
+    slotIndex: 0,
+    anchorLeft: 14,
+    anchorTop: 15,
     screenWidth: 1440,
     screenHeight: 900
   });
   assert.deepEqual(
-    stepped,
+    tightAnchored,
     extLayout.computeStaggerWindowBounds({
       slotIndex: 0,
-      anchorLeft: 36,
-      anchorTop: 50,
+      anchorLeft: 14,
+      anchorTop: 15,
       screenWidth: 1440,
       screenHeight: 900
     })
   );
-  assert.equal(stepped.left, 72);
-  assert.equal(stepped.top, 86);
+  assert.equal(tightAnchored.left, 29);
+  assert.equal(tightAnchored.top, 35);
 
   const nearEdgeAnchored = [];
   for (let slotIndex = 0; slotIndex < 6; slotIndex++) {
     const opts = {
       slotIndex,
-      anchorLeft: 900,
-      anchorTop: 480,
+      anchorLeft: 2820,
+      anchorTop: 505,
       availLeft: 1920,
       availTop: 25,
       screenWidth: 1440,
@@ -208,8 +228,8 @@ test('1. Unit: computeStaggerWindowBounds parity across server/extension and cas
     const s = srvLayout.computeStaggerWindowBounds(opts);
     const e = extLayout.computeStaggerWindowBounds(opts);
     assert.deepEqual(s, e);
-    assert.ok(s.top >= 25 + 48, `Anchored wrap top (${s.top}) must be >= ${25 + 48}`);
-    assert.ok(s.left >= 1920 + 36, `Anchored wrap left (${s.left}) must be >= 1956`);
+    assert.ok(s.top >= 25, `Anchored wrap top (${s.top}) must stay within monitor work area (>= 25)`);
+    assert.ok(s.left >= 1920, `Anchored wrap left (${s.left}) must stay within monitor work area (>= 1920)`);
     nearEdgeAnchored.push(s);
   }
   assert.equal(
@@ -539,7 +559,7 @@ test('4. Extension E2E: REORDER_TABS 12-window wrap safety (top >= 48) and popup
     }, winIds);
 
     for (const w of reorderedWins) {
-      assert.ok(w.top >= 48, `Reordered window ${w.id} top (${w.top}) must be >= 48`);
+      assert.ok(w.top >= 20, `Reordered window ${w.id} top (${w.top}) must stay >= anchor top 20`);
       assert.ok(w.width >= 500, `Reordered window ${w.id} width (${w.width}) must be >= 500`);
       assert.ok(w.height >= 400, `Reordered window ${w.id} height (${w.height}) must be >= 400`);
     }
@@ -550,7 +570,7 @@ test('4. Extension E2E: REORDER_TABS 12-window wrap safety (top >= 48) and popup
       `Expected 12 distinct (left, top) coordinates after REORDER_TABS, got ${JSON.stringify(reorderedWins)}`
     );
 
-    // Also force wraparound on 1440x900 (vGap: 60 -> height 540, maxTop 360 -> wraps at slot 9+)
+    // Also force wraparound on 1440x900 (vGap: 60 -> dy=70 -> wraps cleanly across columns)
     const wrappedRes = await popupPage.evaluate(() =>
       chrome.runtime.sendMessage({
         action: 'REORDER_TABS',
@@ -571,7 +591,7 @@ test('4. Extension E2E: REORDER_TABS 12-window wrap safety (top >= 48) and popup
       );
     }, winIds);
     for (const w of wrappedWins) {
-      assert.ok(w.top >= 48, `Wrapped window ${w.id} top (${w.top}) must be >= 48`);
+      assert.ok(w.top >= 0, `Wrapped window ${w.id} top (${w.top}) must be >= 0`);
       assert.ok(w.width >= 500, `Wrapped window ${w.id} width (${w.width}) must be >= 500`);
       assert.ok(w.height >= 400, `Wrapped window ${w.id} height (${w.height}) must be >= 400`);
     }
@@ -594,8 +614,8 @@ test('4. Extension E2E: REORDER_TABS 12-window wrap safety (top >= 48) and popup
       setRange('gapSlider', '6.5');
     });
 
-    assert.equal(await popupPage.locator('#hVal').innerText(), '45%');
-    assert.equal(await popupPage.locator('#vVal').innerText(), '55%');
+    assert.equal(await popupPage.locator('#hVal').innerText(), '45px');
+    assert.equal(await popupPage.locator('#vVal').innerText(), '55px');
     assert.equal(await popupPage.locator('#gapVal').innerText(), '6.5s');
 
     // Ensure chrome.storage.local write finishes before closing
@@ -612,8 +632,8 @@ test('4. Extension E2E: REORDER_TABS 12-window wrap safety (top >= 48) and popup
     const reopenedPopup = await openPopupWindow(context, sw, extId);
     await reopenedPopup.waitForFunction(() => {
       return (
-        document.getElementById('hVal')?.textContent === '45%' &&
-        document.getElementById('vVal')?.textContent === '55%' &&
+        document.getElementById('hVal')?.textContent === '45px' &&
+        document.getElementById('vVal')?.textContent === '55px' &&
         document.getElementById('gapVal')?.textContent === '6.5s'
       );
     }, null, { timeout: 5000 });
@@ -621,8 +641,8 @@ test('4. Extension E2E: REORDER_TABS 12-window wrap safety (top >= 48) and popup
     assert.equal(await reopenedPopup.inputValue('#hSlider'), '45');
     assert.equal(await reopenedPopup.inputValue('#vSlider'), '55');
     assert.equal(await reopenedPopup.inputValue('#gapSlider'), '6.5');
-    assert.equal(await reopenedPopup.locator('#hVal').innerText(), '45%');
-    assert.equal(await reopenedPopup.locator('#vVal').innerText(), '55%');
+    assert.equal(await reopenedPopup.locator('#hVal').innerText(), '45px');
+    assert.equal(await reopenedPopup.locator('#vVal').innerText(), '55px');
     assert.equal(await reopenedPopup.locator('#gapVal').innerText(), '6.5s');
   } finally {
     await context.close();
@@ -701,10 +721,10 @@ test('5. Server / Playwright E2E: BrowserManager & LAUNCH_ISOLATED_ACCOUNTS stag
       assert.ok(b.height >= 400, `height (${b.height}) must be >= 400`);
       assert.ok(b.top >= 48, `top (${b.top}) must be >= 48`);
     }
-    assert.equal(l2.bounds.left - l1.bounds.left, 36);
-    assert.equal(l3.bounds.left - l2.bounds.left, 36);
-    assert.equal(l2.bounds.top - l1.bounds.top, 36);
-    assert.equal(l3.bounds.top - l2.bounds.top, 36);
+    assert.equal(l2.bounds.left - l1.bounds.left, 15);
+    assert.equal(l3.bounds.left - l2.bounds.left, 15);
+    assert.equal(l2.bounds.top - l1.bounds.top, 20);
+    assert.equal(l3.bounds.top - l2.bounds.top, 20);
     assert.equal(new Set(boundsList.map((b) => `${b.left},${b.top}`)).size, 3);
 
     // Stop account #2 (slotIndex === 1) and launch account #4 -> slot 1 must be recycled
@@ -766,8 +786,8 @@ test('5. Server / Playwright E2E: BrowserManager & LAUNCH_ISOLATED_ACCOUNTS stag
     assert.equal(wsResult.launched, 2);
     assert.equal(wsResult.results[0].slotIndex, 0);
     assert.equal(wsResult.results[1].slotIndex, 1);
-    assert.equal(wsResult.results[1].bounds.left - wsResult.results[0].bounds.left, 36);
-    assert.equal(wsResult.results[1].bounds.top - wsResult.results[0].bounds.top, 36);
+    assert.equal(wsResult.results[1].bounds.left - wsResult.results[0].bounds.left, 15);
+    assert.equal(wsResult.results[1].bounds.top - wsResult.results[0].bounds.top, 20);
     assert.ok(wsResult.results[0].bounds.top >= 48);
     assert.ok(wsResult.results[1].bounds.top >= 48);
   } finally {

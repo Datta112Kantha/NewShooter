@@ -22,13 +22,13 @@
       if (!DOM.isElementVisible(el)) continue;
       const label = el.innerText || el.value || el.getAttribute('aria-label') || '';
       if (matchesSkipKeyword(label)) {
-        await DOM.cdpClickElement(el);
+        DOM.simulateClick(el);
         return true;
       }
     }
     const primary = document.querySelector('button[jsname="LgbsSe"], button.confirm');
     if (primary && DOM.isElementVisible(primary)) {
-      await DOM.cdpClickElement(primary);
+      DOM.simulateClick(primary);
       return true;
     }
     return false;

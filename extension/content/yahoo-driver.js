@@ -84,25 +84,25 @@
 
     let composeBtn = await DOM.waitForElement(composeSelectors, 1500);
     if (composeBtn) {
-      await DOM.cdpClickElement(composeBtn);
+      DOM.simulateClick(composeBtn);
       if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
     }
 
     // 3. Fallback a) Compact compose button / icon
     const compactBtn = await DOM.waitForElement('[data-test-id="icon-btn-compose"], a[aria-label*="Compose" i], [data-icon="compose"], button[title*="Compose" i]', 2000);
     if (compactBtn) {
-      await DOM.cdpClickElement(compactBtn);
+      DOM.simulateClick(compactBtn);
       if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
     }
 
     // 4. Fallback b) Navigation hamburger menu
     const menuBtn = document.querySelector('button[data-test-id="navigation-toggle"], button[aria-label*="Navigation" i], button[aria-label*="Menu" i]');
     if (menuBtn) {
-      await DOM.cdpClickElement(menuBtn);
+      DOM.simulateClick(menuBtn);
       await DOM.sleep(300);
       composeBtn = await DOM.waitForElement(composeSelectors, 2500);
       if (composeBtn) {
-        await DOM.cdpClickElement(composeBtn);
+        DOM.simulateClick(composeBtn);
         if (await DOM.waitForElement(toFieldSelector, 3000)) return true;
       }
     }
@@ -116,29 +116,60 @@
     return false;
   }
 
+  async function resolveTemplateWithSyncedTags(recipientEmail, payload) {
+    const subject = payload.subject ?? '';
+    const body = payload.body ?? '';
+    if (payload.tagsResolved || !TAGS) return { subject, body };
+    let customTags = payload.customTags || {};
+    let tagCounters = payload.tagCounters || {};
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: 'GET_CUSTOM_TAGS' });
+      if (resp?.ok) {
+        customTags = { ...(resp.customTags || {}), ...customTags };
+        tagCounters = { ...(resp.tagCounters || {}), ...tagCounters };
+      }
+    } catch { }
+    const resolved = TAGS.processTags(recipientEmail, { subject, body }, { customTags, tagCounters, senderName: payload.senderName || '' });
+    try { chrome.runtime.sendMessage({ action: 'SAVE_TAG_COUNTERS', tagCounters }).catch(() => { }); } catch { }
+    return resolved;
+  }
+
   async function executeSend(payload) {
     abortFlag = false;
-    const { taskId, recipientEmail, subject, body, attachments = [] } = payload;
-    const resolved = TAGS ? TAGS.processTags(recipientEmail, { subject, body }) : { subject, body };
+    const { taskId, recipientEmail, attachments = [] } = payload;
+    const resolved = await resolveTemplateWithSyncedTags(recipientEmail, payload);
     const report = (status, step, errorMessage) => {
-      chrome.runtime.sendMessage({ action: 'TASK_STATUS_UPDATE', taskId, email: extractEmailFromDom() || payload.accountId, status, step, errorMessage });
+      chrome.runtime.sendMessage({
+        action: 'TASK_STATUS_UPDATE',
+        taskId,
+        tabKey: payload.tabKey,
+        clientId: payload.clientId,
+        accountId: payload.accountId,
+        email: extractEmailFromDom() || payload.accountId,
+        status,
+        step,
+        errorMessage
+      });
     };
 
     try {
       const composeOpened = await openYahooCompose();
       if (!composeOpened) throw new Error('Yahoo Compose button not found');
 
-      if (abortFlag) return report('ABORTED', 'Aborted');
+      if (abortFlag) {
+        report('ABORTED', 'Aborted');
+        return { ok: false, aborted: true };
+      }
 
       const toField = await DOM.waitForElement('#message-to-field, input[aria-label*="To" i]', 8000);
       if (!toField) throw new Error('Yahoo To field not found');
-      await DOM.typeOrganic(toField, recipientEmail, { useCdp: true });
-      toField.focus();
-      await chrome.runtime.sendMessage({ action: 'CDP_ENTER' }).catch(() => {});
+      await DOM.typeOrganic(toField, recipientEmail, { useCdp: false, fast: true });
+      await DOM.sleep(100);
+      DOM.pressEnter(toField);
 
       const subjField = await DOM.waitForElement('[data-test-id="compose-subject"], input[placeholder="Subject"]', 6000);
       if (!subjField) throw new Error('Yahoo Subject input not found');
-      await DOM.typeOrganic(subjField, resolved.subject, { useCdp: true });
+      await DOM.typeOrganic(subjField, resolved.subject, { useCdp: false, fast: true });
 
       const bodyField = await DOM.waitForElement('[data-test-id="rte"] [contenteditable="true"], div[aria-label="Message body"][contenteditable="true"]', 6000);
       if (!bodyField) throw new Error('Yahoo body editor not found');
@@ -154,18 +185,24 @@
         }
       }
 
-      if (abortFlag) return report('ABORTED', 'Aborted');
+      if (abortFlag) {
+        report('ABORTED', 'Aborted');
+        return { ok: false, aborted: true };
+      }
       const sendBtn = await DOM.waitForElement('[data-test-id="compose-send-button"], button[title="Send this email"]', 6000);
       if (!sendBtn) throw new Error('Yahoo Send button not found');
-      await DOM.cdpClickElement(sendBtn);
+      DOM.simulateClick(sendBtn);
       await DOM.sleep(800);
       const folders = scrapeFolderCounts();
       if (folders.isBlocked) {
-        return report('BLOCKED', 'Send Limit Reached', 'Yahoo sending limit reached');
+        report('BLOCKED', 'Send Limit Reached', 'Yahoo sending limit reached');
+        return { ok: false, error: 'Yahoo sending limit reached' };
       }
       report('SENT', 'Completed');
+      return { ok: true };
     } catch (err) {
       report('FAILED', 'Error', err.message);
+      return { ok: false, error: err.message };
     }
   }
 
@@ -177,9 +214,11 @@
     root.id = 'ns-relay-sidebar';
     Object.assign(root.style, {
       position: 'fixed',
-      left: '14px',
-      bottom: '16px',
-      width: '264px',
+      left: '8px',
+      bottom: '8px',
+      width: 'clamp(160px, 38vw, 224px)',
+      maxHeight: '82vh',
+      overflowY: 'auto',
       background: '#18181b',
       color: '#e4e4e7',
       border: '1px solid #3f3f46',
@@ -187,8 +226,7 @@
       boxShadow: '0 14px 36px rgba(0,0,0,0.45)',
       fontFamily: 'system-ui, -apple-system, sans-serif',
       fontSize: '12px',
-      zIndex: '2147483000',
-      overflow: 'hidden'
+      zIndex: '2147483000'
     });
 
     const header = document.createElement('div');
@@ -286,7 +324,7 @@
     root.append(header, bodyWrap);
 
     const STORAGE_KEY = 'ns_sidebar_collapsed';
-    let collapsed = true;
+    let collapsed = false;
     try {
       const saved = sessionStorage.getItem(STORAGE_KEY);
       if (saved !== null) {
@@ -329,21 +367,30 @@
       abortFlag = false;
       startBtn.textContent = 'Stop';
       startBtn.style.background = '#dc2626';
+      let sentCount = 0;
+      let failedCount = 0;
+      let lastError = '';
       for (let i = 0; i < recipients.length; i++) {
         if (abortFlag) break;
         statusLine.textContent = `Sending ${i + 1}/${recipients.length}`;
-        await executeSend({
+        const res = await executeSend({
           taskId: `local_${Date.now()}_${i}`,
           recipientEmail: recipients[i],
           subject: subjIn.value,
           body: msgArea.value
         });
-        await DOM.sleep(1500);
+        if (res?.ok) sentCount += 1;
+        else if (!res?.aborted) {
+          failedCount += 1;
+          lastError = res?.error || 'Send failed';
+          statusLine.textContent = `Err: ${lastError}`;
+        }
+        if (i < recipients.length - 1 && !abortFlag) await DOM.sleep(1500);
       }
       localRunning = false;
       startBtn.textContent = 'Start';
       startBtn.style.background = '#16a34a';
-      if (!abortFlag) statusLine.textContent = `Done (${recipients.length})`;
+      if (!abortFlag) statusLine.textContent = failedCount === 0 ? `Done (${sentCount})` : `Failed: ${lastError}`;
     });
 
     document.body.appendChild(root);

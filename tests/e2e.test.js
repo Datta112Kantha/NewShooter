@@ -544,9 +544,10 @@ test('E2E Extension Core Fixes: CDP single-char typing, Captcha wait/resume + cl
     await extPopup.waitForSelector('#loginIds .gid-err-fatal .error-tag', { timeout: 5000 });
     assert.match(await extPopup.locator('#loginIds .error-tag').innerText(), /Wrong password/);
 
-    // Default behavior is now stagger mode
+    // Default behavior is stagger mode (original 10px gap -> 15px X / 20px Y offset)
     const gridDef = await extPopup.evaluate(() => chrome.runtime.sendMessage({ action: 'OPEN_TABS_GRID', count: 3, startUrls: ['about:blank', 'about:blank', 'about:blank'] }));
-    assert.equal(gridDef.opened[1].left - gridDef.opened[0].left, 36, 'Expected default OPEN_TABS_GRID to open in diagonal stagger mode (36px offset)');
+    assert.equal(gridDef.opened[1].left - gridDef.opened[0].left, 15, 'Expected default OPEN_TABS_GRID to open in diagonal stagger mode (15px X offset)');
+    assert.equal(gridDef.opened[1].top - gridDef.opened[0].top, 20, 'Expected default OPEN_TABS_GRID to open in diagonal stagger mode (20px Y offset)');
 
     // Explicit tile layout tests grid gap calculations
     const gridA = await extPopup.evaluate(() => chrome.runtime.sendMessage({ action: 'OPEN_TABS_GRID', count: 4, layout: 'tile', stagger: false, hGap: 10, vGap: 10, startUrls: ['about:blank', 'about:blank', 'about:blank', 'about:blank'] }));
@@ -762,7 +763,7 @@ test('E2E Web UI Parity & Extension Popup Interactive Controls (confirm dialogs,
     await page.selectOption('#tabNumber', '4');
     await page.locator('#hSlider').fill('40');
     await page.locator('#hSlider').dispatchEvent('input');
-    assert.equal(await page.locator('#hVal').innerText(), '40%');
+    assert.equal(await page.locator('#hVal').innerText(), '40px');
 
     // Live input highlighting & idCount update
     await page.click('#loginIds');
@@ -953,8 +954,7 @@ test('E2E Extension Drivers: gds-driver, support-driver, drive-driver, gmail-dri
     const gmailPage = await context.newPage();
     await gmailPage.goto('https://mail.google.com/mail/u/0/#inbox', { waitUntil: 'load' });
     await gmailPage.waitForSelector('#ns-relay-sidebar', { timeout: 8000 });
-    // Expand sidebar to verify controls mount cleanly
-    await gmailPage.click('#ns-relay-sidebar > div:first-child');
+    // Sidebar is expanded by default (Option A — original srv.js parity)
     assert.equal(await gmailPage.locator('#ns-sidebar-recipients').isVisible(), true);
     assert.equal(await gmailPage.locator('#ns-sidebar-start').isVisible(), true);
 

@@ -12,7 +12,7 @@ const { processTags, PREDEFINED_TAG_CATALOG } = require('../core/tagEngine');
 const { convertHtml } = require('../core/pdfConverter');
 const { probeProxyIp } = require('../proxy/proxyBridge');
 const proxyParser = require('../proxy/proxyParser');
-const { buildExtensionZip } = require('./extensionPacker');
+const { buildExtensionZip, buildServerConfigSource } = require('./extensionPacker');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -367,14 +367,15 @@ function createServer(options = {}) {
     store.save();
     wsHub.broadcastDashboards({ type: 'SHOOT_STARTED', shootState: store.state.shootState });
 
-    // Stagger execution per provider delay timing without blocking HTTP response
-    const perAccountOffset = new Map();
+    // Stagger execution per tab & provider delay timing without blocking HTTP response
+    const perTabOffset = new Map();
     for (const task of tasks) {
       const provider = task.tab.provider || 'gmail';
       const delaySec = Number(store.state.shootSettings[provider] || 3);
-      const countSoFar = perAccountOffset.get(task.tab.accountId) || 0;
+      const tabTrackKey = task.tab.key || task.tab.accountId;
+      const countSoFar = perTabOffset.get(tabTrackKey) || 0;
       const delayMs = isTest ? countSoFar * 300 : countSoFar * delaySec * 1000;
-      perAccountOffset.set(task.tab.accountId, countSoFar + 1);
+      perTabOffset.set(tabTrackKey, countSoFar + 1);
 
       const timer = setTimeout(() => {
         shootTimers.delete(timer);
@@ -384,22 +385,26 @@ function createServer(options = {}) {
           type: 'EXECUTE_DISPATCH',
           taskId: task.taskId,
           campaignId: shootId,
+          tabKey: task.tab.key,
+          clientId: task.tab.clientId || '',
           accountId: task.tab.accountId,
+          email: task.tab.email || '',
           tabId: task.tab.tabId,
           provider: task.tab.provider || 'gmail',
           recipientEmail: task.recipientEmail,
           subject: task.subject,
           body: task.body,
           isHtml: true,
+          tagsResolved: true,
           attachments: task.attachments
         };
 
-        const delivered = wsHub.sendToAccount(task.tab.accountId, payload);
+        const delivered = wsHub.sendToTab(task.tab, payload);
         if (delivered) {
           store.upsertOnlineTab({
             ...task.tab,
             tabKey: task.tab.key,
-            status: `Sending ${Math.min(countSoFar + 1, perAccountOffset.get(task.tab.accountId))}/${perAccountOffset.get(task.tab.accountId)}`
+            status: `Sending ${Math.min(countSoFar + 1, perTabOffset.get(tabTrackKey))}/${perTabOffset.get(tabTrackKey)}`
           });
         } else {
           // Offline tab in local UI demo mode: mark simulated send complete cleanly if no WS client bound
@@ -548,17 +553,21 @@ function createServer(options = {}) {
           type: 'EXECUTE_DISPATCH',
           taskId,
           campaignId: shootId,
+          tabKey: tab.key,
+          clientId: tab.clientId || '',
           accountId: tab.accountId,
+          email: tab.email || '',
           tabId: tab.tabId,
           provider: tab.provider || 'gmail',
           recipientEmail: recipient,
           subject: resolved.subject,
           body: resolved.body,
           isHtml: true,
+          tagsResolved: true,
           attachments: generatedAttachments
         };
 
-        const delivered = wsHub.sendToAccount(tab.accountId, payload);
+        const delivered = wsHub.sendToTab(tab, payload);
         if (delivered) {
           store.upsertOnlineTab({
             ...tab,
@@ -799,23 +808,7 @@ function createServer(options = {}) {
         return serveFile(res, path.join(publicDir, 'gmass.html'), req);
       }
 
-      // ── Static Assets ───────────────────────────────────────────────────────
-      if (
-        pathname.startsWith('/assets/') ||
-        pathname.startsWith('/css/') ||
-        pathname.startsWith('/js/') ||
-        pathname.startsWith('/downloads/')
-      ) {
-        const rel = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
-        const abs = path.resolve(publicDir, '.' + rel);
-        if (!abs.startsWith(path.resolve(publicDir))) {
-          res.writeHead(403);
-          return res.end('Forbidden');
-        }
-        return serveFile(res, abs, req);
-      }
-
-      // ── Extension Download Endpoint ──────────────────────────────────────────
+      // ── Extension Download Endpoint (Checked BEFORE static /downloads/) ──────
       if (
         pathname === '/api/download-extension' ||
         pathname === '/download-extension' ||
@@ -823,7 +816,29 @@ function createServer(options = {}) {
         pathname === '/downloads/bin4ry-relay-extension.zip'
       ) {
         try {
-          const zipBuf = buildExtensionZip(extensionDir);
+          const port = server?.address?.()?.port || browserManager?.serverPort || 8080;
+          let httpUrl = '';
+          let wsUrl = '';
+          if (process.env.PUBLIC_URL) {
+            try {
+              const pub = new URL(process.env.PUBLIC_URL);
+              httpUrl = pub.origin;
+              wsUrl = `${pub.protocol === 'https:' ? 'wss:' : 'ws:'}//${pub.host}`;
+            } catch {}
+          }
+          if (!wsUrl) {
+            const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${port}`).split(',')[0].trim();
+            const rawProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+            const isLocalHost = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(rawHost);
+            const isSecure = rawProto === 'https' || (!rawProto && !isLocalHost);
+            httpUrl = `${isSecure ? 'https' : 'http'}://${rawHost}`;
+            wsUrl = `${isSecure ? 'wss' : 'ws'}://${rawHost}`;
+          }
+          const zipBuf = buildExtensionZip(extensionDir, {
+            virtualFiles: {
+              'lib/server-config.js': buildServerConfigSource({ wsUrl, httpUrl })
+            }
+          });
           res.writeHead(200, {
             'Content-Type': 'application/zip',
             'Content-Disposition': 'attachment; filename="bin4ry-relay-extension.zip"',
@@ -838,6 +853,22 @@ function createServer(options = {}) {
           console.error('Error serving extension zip:', err);
           return sendJson(res, 500, { ok: false, error: 'Failed to build extension zip' });
         }
+      }
+
+      // ── Static Assets ───────────────────────────────────────────────────────
+      if (
+        pathname.startsWith('/assets/') ||
+        pathname.startsWith('/css/') ||
+        pathname.startsWith('/js/') ||
+        pathname.startsWith('/downloads/')
+      ) {
+        const rel = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
+        const abs = path.resolve(publicDir, '.' + rel);
+        if (!abs.startsWith(path.resolve(publicDir))) {
+          res.writeHead(403);
+          return res.end('Forbidden');
+        }
+        return serveFile(res, abs, req);
       }
 
       // ── Controller Compatibility APIs ───────────────────────────────────────
@@ -946,11 +977,16 @@ function createServer(options = {}) {
         const body = await parseBodyParams(req);
         if (req.method === 'DELETE' || body.action === 'delete') {
           const ok = store.deleteTag(body.name || body.tag);
-          return sendJson(res, 200, { ok, tags: store.getTags() });
+          const allTags = store.getTags();
+          wsHub.broadcastDashboards({ type: 'TAGS_UPDATED', customTags: allTags });
+          wsHub.broadcastAgents({ type: 'TAGS_UPDATED', customTags: allTags });
+          return sendJson(res, 200, { ok, tags: allTags });
         }
         const created = store.upsertTag(body.name || body.tag, body.values, body.type);
-        wsHub.broadcastDashboards({ type: 'TAGS_UPDATED', customTags: store.getTags() });
-        return sendJson(res, 200, { ok: true, created, tags: store.getTags() });
+        const allTags = store.getTags();
+        wsHub.broadcastDashboards({ type: 'TAGS_UPDATED', customTags: allTags });
+        wsHub.broadcastAgents({ type: 'TAGS_UPDATED', customTags: allTags });
+        return sendJson(res, 200, { ok: true, created, tags: allTags });
       }
 
       // ── Native Relay Extension Handshake (/V3/relay.php) ──────────────────
@@ -1118,8 +1154,12 @@ function createServer(options = {}) {
           }
 
           case 'getFolders': {
-            if (body.accountId) {
-              wsHub.sendToAccount(body.accountId, { type: 'FETCH_FOLDERS', tabId: body.tabId });
+            const targetTab = (body.key && store.state.onlineTabs[body.key])
+              || (body.accountId && store.listOnlineTabs().find((t) => t.accountId === body.accountId && (body.tabId == null || Number(t.tabId) === Number(body.tabId))));
+            if (targetTab) {
+              wsHub.sendToTab(targetTab, { type: 'FETCH_FOLDERS', tabId: targetTab.tabId, tabKey: targetTab.key });
+            } else if (body.accountId) {
+              wsHub.sendToAccount(body.accountId, { type: 'FETCH_FOLDERS', tabId: body.tabId, tabKey: body.key });
             } else {
               wsHub.broadcastAgents({ type: 'FETCH_FOLDERS' });
             }
@@ -1142,8 +1182,8 @@ function createServer(options = {}) {
               || store.listOnlineTabs().find((t) => t.accountId === accountId || (body.key && t.key === body.key) || (body.email && t.email === body.email));
 
             const isSessionRunning = accountId ? Boolean(browserManager.getRunningSession(accountId)) : false;
-            const isWsConnected = accountId ? wsHub.isAccountConnected(accountId) : false;
-            const isOffline = !isSessionRunning || !isWsConnected;
+            const isWsConnected = wsHub.isAccountConnected(accountId, targetTab?.key || body.key, targetTab?.clientId);
+            const isOffline = !isSessionRunning && !isWsConnected;
 
             if (isOffline) {
               // BROWSER IS OFFLINE: Re-open browser window and attempt shoot!
@@ -1191,7 +1231,11 @@ function createServer(options = {}) {
               }
             } else {
               // Browser is already online: send reload command to extension
-              wsHub.sendToAccount(accountId, { type: 'RELOAD_TABS', tabIds: [tabId] });
+              wsHub.sendToTab(targetTab || { accountId, tabKey: body.key }, {
+                type: 'RELOAD_TABS',
+                tabIds: [targetTab?.tabId ?? tabId],
+                tabKey: targetTab?.key || body.key
+              });
               // If shoot is active or data allocated, attempt shoot
               if (targetTab && (store.state.shootState?.active || targetTab.dataAllocated)) {
                 attemptShootForTab(targetTab).catch((err) => {
@@ -1206,36 +1250,39 @@ function createServer(options = {}) {
           case 'reloadAll': {
             const tabs = store.listOnlineTabs();
             let reopenedCount = 0;
-            const seenAccounts = new Set();
+            const seenKeys = new Set();
 
             for (const t of tabs) {
+              const dedupKey = t.key || t.accountId;
+              if (!dedupKey || seenKeys.has(dedupKey)) continue;
+              seenKeys.add(dedupKey);
               const accId = t.accountId;
-              if (!accId || seenAccounts.has(accId)) continue;
-              seenAccounts.add(accId);
 
-              const isSessionRunning = Boolean(browserManager.getRunningSession(accId));
-              const isWsConnected = wsHub.isAccountConnected(accId);
+              const isSessionRunning = Boolean(accId && browserManager.getRunningSession(accId));
+              const isWsConnected = wsHub.isAccountConnected(accId, t.key, t.clientId);
 
-              if (!isSessionRunning || !isWsConnected) {
+              if (!isSessionRunning && !isWsConnected) {
                 // Offline: Re-open browser window and queue shoot
                 store.upsertOnlineTab({
                   ...t,
                   status: 'Reopening...',
                   isActive: true
                 });
-                pendingShoots.add(accId);
-                const relaunchOpts = { slotIndex: reopenedCount };
-                for (const key of ['screenWidth', 'screenHeight', 'availLeft', 'availTop']) {
-                  if (body[key] !== undefined) relaunchOpts[key] = body[key];
+                if (accId) {
+                  pendingShoots.add(accId);
+                  const relaunchOpts = { slotIndex: reopenedCount };
+                  for (const key of ['screenWidth', 'screenHeight', 'availLeft', 'availTop']) {
+                    if (body[key] !== undefined) relaunchOpts[key] = body[key];
+                  }
+                  browserManager.launchAccount(accId, relaunchOpts).catch((err) => {
+                    console.error(`Failed to re-open browser for ${accId}:`, err);
+                    pendingShoots.delete(accId);
+                  });
+                  reopenedCount++;
                 }
-                browserManager.launchAccount(accId, relaunchOpts).catch((err) => {
-                  console.error(`Failed to re-open browser for ${accId}:`, err);
-                  pendingShoots.delete(accId);
-                });
-                reopenedCount++;
               } else {
                 // Online: reload tab
-                wsHub.sendToAccount(accId, { type: 'RELOAD_TABS', tabIds: [t.tabId] });
+                wsHub.sendToTab(t, { type: 'RELOAD_TABS', tabIds: [t.tabId], tabKey: t.key });
                 if (store.state.shootState?.active || t.dataAllocated) {
                   attemptShootForTab(t).catch(() => {});
                 }
@@ -1246,15 +1293,21 @@ function createServer(options = {}) {
             return sendJson(res, 200, { ok: true, reopenedCount });
           }
 
-          case 'closeTab':
+          case 'closeTab': {
+            const closeTarget = (body.key && store.state.onlineTabs[body.key]) || null;
             if (body.accountId && browserManager.getRunningSession(body.accountId)) {
               await browserManager.stopAccount(body.accountId);
             } else {
-              wsHub.sendToAccount(body.accountId, { type: 'CLOSE_TAB', tabId: body.tabId });
+              wsHub.sendToTab(closeTarget || { accountId: body.accountId, tabKey: body.key }, {
+                type: 'CLOSE_TAB',
+                tabId: closeTarget?.tabId ?? body.tabId,
+                tabKey: closeTarget?.key || body.key
+              });
               store.removeOnlineTab(body.key || body.accountId || body.tabId);
             }
             wsHub.broadcastDashboards({ type: 'TABS_UPDATED', onlineTabs: store.listOnlineTabs() });
             return sendJson(res, 200, { ok: true, onlineTabs: store.listOnlineTabs() });
+          }
 
           case 'closeAll':
             await browserManager.stopAll();
@@ -1471,11 +1524,34 @@ function createServer(options = {}) {
         }
 
         if (req.method === 'POST' && subAction === 'reload') {
-          if (tab && tab.accountId) {
-            wsHub.sendToAccount(tab.accountId, { type: 'RELOAD_TABS', tabIds: [tab.tabId] });
+          if (tab) {
+            wsHub.sendToTab(tab, { type: 'RELOAD_TABS', tabIds: [tab.tabId], tabKey: tab.key });
           }
           return sendJson(res, 200, { ok: true, reloaded: true, tab });
         }
+      }
+
+      // ── Custom Tags Live Preview API (/api/tags/preview) ────────────────────
+      if (pathname === '/api/tags/preview' && req.method === 'POST') {
+        const sess = requireAuthApi(req, res);
+        if (!sess) return;
+        const body = await parseBodyParams(req);
+        const recipient = String(body.recipient || body.email || 'alex.morgan@example.com').trim() || 'alex.morgan@example.com';
+        const template = String(body.template ?? body.text ?? '');
+        const customTags = (body.customTags && typeof body.customTags === 'object') ? body.customTags : store.getTags();
+        const previewCounters = { ...(store.state.tagCounters || {}) };
+        const cache = {};
+        const evaluated = processTags(
+          recipient,
+          { text: template },
+          {
+            customTags,
+            tagCounters: previewCounters,
+            senderName: body.senderName || store.state.compose?.senderName || 'Support Team',
+            cache
+          }
+        );
+        return sendJson(res, 200, { ok: true, output: evaluated.text, recipient });
       }
 
       // ── Custom Tags REST API (/api/tags) ────────────────────────────────────
@@ -1490,8 +1566,10 @@ function createServer(options = {}) {
           const name = body.name || body.tag;
           if (!name) return sendJson(res, 400, { ok: false, error: 'Tag name required' });
           const created = store.upsertTag(name, body.values, body.type);
-          wsHub.broadcastDashboards({ type: 'TAGS_UPDATED', customTags: store.getTags() });
-          return sendJson(res, 200, { ok: true, created, tags: store.getTags() });
+          const allTags = store.getTags();
+          wsHub.broadcastDashboards({ type: 'TAGS_UPDATED', customTags: allTags });
+          wsHub.broadcastAgents({ type: 'TAGS_UPDATED', customTags: allTags });
+          return sendJson(res, 200, { ok: true, created, tags: allTags });
         }
       }
 
@@ -1515,14 +1593,18 @@ function createServer(options = {}) {
           const values = body.values !== undefined ? body.values : existing.values;
           const type = body.type !== undefined ? body.type : existing.type;
           const created = store.upsertTag(rawName, values, type);
-          wsHub.broadcastDashboards({ type: 'TAGS_UPDATED', customTags: store.getTags() });
-          return sendJson(res, 200, { ok: true, created, tags: store.getTags() });
+          const allTags = store.getTags();
+          wsHub.broadcastDashboards({ type: 'TAGS_UPDATED', customTags: allTags });
+          wsHub.broadcastAgents({ type: 'TAGS_UPDATED', customTags: allTags });
+          return sendJson(res, 200, { ok: true, created, tags: allTags });
         }
 
         if (req.method === 'DELETE') {
           const ok = store.deleteTag(rawName);
-          wsHub.broadcastDashboards({ type: 'TAGS_UPDATED', customTags: store.getTags() });
-          return sendJson(res, 200, { ok, tags: store.getTags() });
+          const allTags = store.getTags();
+          wsHub.broadcastDashboards({ type: 'TAGS_UPDATED', customTags: allTags });
+          wsHub.broadcastAgents({ type: 'TAGS_UPDATED', customTags: allTags });
+          return sendJson(res, 200, { ok, tags: allTags });
         }
       }
 
@@ -1913,13 +1995,17 @@ function createServer(options = {}) {
             type: 'EXECUTE_DISPATCH',
             taskId: `${gmassId}_${i}`,
             campaignId: gmassId,
+            tabKey: tab.key,
+            clientId: tab.clientId || '',
             accountId: tab.accountId,
+            email: tab.email || '',
             tabId: tab.tabId,
             provider: tab.provider || 'gmail',
             recipientEmail: recipient,
             subject: resolved.subject,
             body: resolved.message,
             isHtml: true,
+            tagsResolved: true,
             attachments
           };
 
@@ -1937,7 +2023,7 @@ function createServer(options = {}) {
             const timer = setTimeout(() => {
               shootTimers.delete(timer);
               if (store.state.gmass.paused || store.state.gmass.activeCampaignId !== gmassId) return;
-              const ok = wsHub.sendToAccount(tab.accountId, taskMsg);
+              const ok = wsHub.sendToTab(tab, taskMsg);
               entry.status = ok ? 'dispatched' : 'queued';
               store.save();
               wsHub.broadcastDashboards({ type: 'GMASS_PROGRESS', entry, gmass: store.state.gmass });
@@ -1946,7 +2032,7 @@ function createServer(options = {}) {
             timer.unref();
             shootTimers.add(timer);
           } else {
-            const delivered = wsHub.sendToAccount(tab.accountId, taskMsg);
+            const delivered = wsHub.sendToTab(tab, taskMsg);
             const entry = {
               id: `${gmassId}_${i}`,
               recipient,

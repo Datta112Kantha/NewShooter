@@ -97,23 +97,23 @@ test('E2E Small-Window Viewport Compose, Sidebar Parity, and Readiness Announcem
     }
     assert.ok(app.store.listOnlineTabs().some((t) => t.email === 'smallgm@gmail.com'), 'Expected Gmail decoupled INBOX_READY');
 
-    // Sidebar mounted
+    // Sidebar mounted and expanded by default (Option A — original srv.js parity)
     await gmPage.waitForSelector('#ns-relay-sidebar', { timeout: 6000 });
-    // Verify sessionStorage persistence of collapsed state
     const initCollapsed = await gmPage.evaluate(() => sessionStorage.getItem('ns_sidebar_collapsed'));
-    assert.equal(initCollapsed, 'true');
-
-    // Click header to expand
-    await gmPage.click('#ns-relay-sidebar > div:first-child');
+    assert.equal(initCollapsed, 'false');
     await gmPage.waitForFunction(() => document.getElementById('ns-sidebar-recipients').offsetParent !== null);
-    const expandedVal = await gmPage.evaluate(() => sessionStorage.getItem('ns_sidebar_collapsed'));
-    assert.equal(expandedVal, 'false');
 
-    // Click header again to collapse
+    // Click header to collapse
     await gmPage.click('#ns-relay-sidebar > div:first-child');
     await gmPage.waitForFunction(() => document.getElementById('ns-sidebar-recipients').offsetParent === null);
-    const reCollapsedVal = await gmPage.evaluate(() => sessionStorage.getItem('ns_sidebar_collapsed'));
-    assert.equal(reCollapsedVal, 'true');
+    const collapsedVal = await gmPage.evaluate(() => sessionStorage.getItem('ns_sidebar_collapsed'));
+    assert.equal(collapsedVal, 'true');
+
+    // Click header again to re-expand
+    await gmPage.click('#ns-relay-sidebar > div:first-child');
+    await gmPage.waitForFunction(() => document.getElementById('ns-sidebar-recipients').offsetParent !== null);
+    const reExpandedVal = await gmPage.evaluate(() => sessionStorage.getItem('ns_sidebar_collapsed'));
+    assert.equal(reExpandedVal, 'false');
 
     // Dispatch send: compose button is initially hidden; fallback clicks hamburger menu
     app.wsHub.sendToAccount('smallgm@gmail.com', {
@@ -262,6 +262,87 @@ test('E2E Small-Window Viewport Compose, Sidebar Parity, and Readiness Announcem
     assert.equal(ySent.to, 'ytarget@domain.com');
     assert.equal(ySent.subject, 'Yahoo compact test');
     await yPage.close();
+
+    // 4. Gmail Small Window (500x400) with MINIMIZED compose bar & inline left-rail docking (Bug #3 + #4):
+    // - #ns-relay-sidebar docks inline before .nH.oy8Mbf.nn.aeN, expanded by default
+    // - #inbox?compose=new is already in hash while .AD compose bar is minimized
+    // - Sending via sidebar Start expands minimized compose, resolves 63+custom tags, and sends with ZERO CDP!
+    app.store.upsertTag('status', ['Confirmed'], 'static');
+    app.wsHub.broadcastAgents({ type: 'TAGS_UPDATED', customTags: app.store.getTags() });
+    await new Promise((r) => setTimeout(r, 150));
+
+    await context.route('https://mail.google.com/mail/u/9/**', (route) => {
+      route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        body: `<!doctype html><html><head><title>Inbox - mincompose@gmail.com - Gmail</title></head><body>
+          <div style="display:flex">
+            <div class="nH oy8Mbf nn aeN" style="width:120px">
+              <div gh="cm" role="button">Compose</div>
+            </div>
+            <div role="main" style="flex:1">
+              <input name="q" type="text" placeholder="Search mail" />
+            </div>
+          </div>
+          <!-- Minimized Gmail compose bar (header visible, body hidden) -->
+          <div class="AD" role="dialog" aria-label="New Message">
+            <div class="Hm" style="height:28px;background:#333;color:#fff;cursor:pointer">
+              <span class="aYF">New Message</span>
+              <img class="Hl" aria-label="Maximize" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" style="width:16px;height:16px" onclick="document.getElementById('minComposeBody').style.display='block';" />
+            </div>
+            <div id="minComposeBody" style="display:none">
+              <input class="agP aFw" aria-label="To" type="text" />
+              <input name="subjectbox" type="text" />
+              <div class="Am Al editable" aria-label="Message Body" contenteditable="true" style="min-height:30px"></div>
+              <div id="minSendBtn" role="button" aria-label="Send">Send</div>
+            </div>
+          </div>
+          <script>
+            document.getElementById('minSendBtn').addEventListener('click', function () {
+              window.__minGmSent = {
+                to: document.querySelector('input.agP.aFw').value,
+                subject: document.querySelector('input[name="subjectbox"]').value,
+                body: document.querySelector('div.Am.Al.editable').innerHTML
+              };
+            });
+          </script>
+        </body></html>`
+      });
+    });
+
+    const minPage = await context.newPage();
+    await minPage.goto('https://mail.google.com/mail/u/9/#inbox?compose=new', { waitUntil: 'load' });
+    await minPage.waitForSelector('#ns-relay-sidebar.ns-docked-inline', { timeout: 6000 });
+
+    // Auto-open on boot should already have expanded the minimized compose pane!
+    await minPage.waitForFunction(() => {
+      const inp = document.querySelector('input.agP.aFw');
+      return Boolean(inp && inp.getBoundingClientRect().width > 0);
+    }, null, { timeout: 6000 });
+
+    // Re-minimize manually to verify Start button also un-minimizes on demand
+    await minPage.evaluate(() => {
+      document.getElementById('minComposeBody').style.display = 'none';
+    });
+
+    await minPage.fill('#ns-sidebar-recipients', 'buyer@example.com');
+    await minPage.fill('#ns-sidebar-subject', 'Order {orderno} - {status} - {grandtotal}');
+    await minPage.fill('#ns-sidebar-message', 'Tracking {tracking} for {productname} ({city}, {state})');
+    await minPage.click('#ns-sidebar-start');
+
+    await minPage.waitForFunction(() => Boolean(window.__minGmSent), null, { timeout: 10000 });
+    const minSent = await minPage.evaluate(() => window.__minGmSent);
+    assert.equal(minSent.to, 'buyer@example.com');
+    assert.match(minSent.subject, /^Order \d{10} - Confirmed - \$\d+\.\d{2}$/, `Unexpected resolved subject: ${minSent.subject}`);
+    assert.doesNotMatch(minSent.body, /\{tracking\}|\{productname\}|\{city\}|\{state\}/, `Unresolved tags in body: ${minSent.body}`);
+
+    // Verify zero chrome.debugger locks were attached to this Gmail tab
+    const cdpLocks = await sw.evaluate(async () => {
+      const ses = await chrome.storage.session.get(['cdpLocks']);
+      return ses.cdpLocks || {};
+    });
+    assert.equal(Object.keys(cdpLocks).length, 0, `Expected 0 CDP debugger locks on Gmail tabs, got ${JSON.stringify(cdpLocks)}`);
+    await minPage.close();
 
   } finally {
     await context.close();

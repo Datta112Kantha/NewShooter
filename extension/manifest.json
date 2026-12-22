@@ -12,6 +12,7 @@
     "alarms",
     "windows",
     "cookies",
+    "browsingData",
     "notifications",
     "proxy",
     "webRequest",
@@ -76,6 +77,7 @@
         "https://*/*"
       ],
       "js": [
+        "lib/server-config.js",
         "lib/automation-settings.js",
         "lib/totp.js",
         "lib/credentials.js",

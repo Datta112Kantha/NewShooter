@@ -20,8 +20,8 @@
     const hSlider = document.getElementById('hSlider');
     const vSlider = document.getElementById('vSlider');
     return {
-      hGap: Number(hSlider?.value || 20),
-      vGap: Number(vSlider?.value || 20),
+      hGap: Number(hSlider?.value || 10),
+      vGap: Number(vSlider?.value || 10),
       screenWidth: window.screen?.availWidth || 1440,
       screenHeight: window.screen?.availHeight || 900,
       availLeft: Number(window.screen?.availLeft || 0),
@@ -37,9 +37,10 @@
     try {
       chrome.storage.local.set({
         [LAYOUT_PREFS_KEY]: {
-          hGap: Number(hSlider?.value || 20),
-          vGap: Number(vSlider?.value || 20),
-          gapSec: Number(gapSlider?.value || 4)
+          hGap: Number(hSlider?.value || 10),
+          vGap: Number(vSlider?.value || 10),
+          gapSec: Number(gapSlider?.value || 4),
+          unit: 'px'
         }
       });
     } catch { }
@@ -56,15 +57,18 @@
       const hSlider = document.getElementById('hSlider');
       const vSlider = document.getElementById('vSlider');
       const gapSlider = document.getElementById('gapSlider');
-      if (prefs.hGap != null && hSlider) {
-        hSlider.value = String(prefs.hGap);
+      // Migrate old pre-px saved defaults (20%) to 10px default cleanly
+      const hVal = (prefs.unit !== 'px' && Number(prefs.hGap) === 20) ? 10 : prefs.hGap;
+      const vVal = (prefs.unit !== 'px' && Number(prefs.vGap) === 20) ? 10 : prefs.vGap;
+      if (hVal != null && hSlider) {
+        hSlider.value = String(hVal);
         const hValEl = document.getElementById('hVal');
-        if (hValEl) hValEl.textContent = `${hSlider.value}%`;
+        if (hValEl) hValEl.textContent = `${hSlider.value}px`;
       }
-      if (prefs.vGap != null && vSlider) {
-        vSlider.value = String(prefs.vGap);
+      if (vVal != null && vSlider) {
+        vSlider.value = String(vVal);
         const vValEl = document.getElementById('vVal');
-        if (vValEl) vValEl.textContent = `${vSlider.value}%`;
+        if (vValEl) vValEl.textContent = `${vSlider.value}px`;
       }
       if (prefs.gapSec != null && gapSlider) {
         gapSlider.value = String(prefs.gapSec);
@@ -363,7 +367,22 @@
     document.getElementById('setTypingSpeed').value = cur.typingSpeed || 'normal';
     document.getElementById('setHumanize').checked = Boolean(cur.humanizeTyping);
     document.getElementById('setTotpRetries').value = String(cur.totpMaxRetries || 3);
-    document.getElementById('setWsUrl').value = cur.wsUrl || 'ws://127.0.0.1:8080';
+    document.getElementById('setWsUrl').value = cur.wsUrl || SET?.DEFAULTS?.wsUrl || 'ws://127.0.0.1:8080';
+  }
+
+  function updateWsChip(connected, wsUrl) {
+    const wsChip = document.getElementById('wsChip');
+    if (!wsChip) return;
+    const label = wsChip.querySelector('span:last-child');
+    const dot = wsChip.querySelector('.active-chip__dot');
+    if (label) label.textContent = connected ? 'Active' : 'Standby';
+    if (dot) {
+      dot.style.background = connected ? '#4ade80' : '#fbbf24';
+      dot.style.boxShadow = connected ? '0 0 6px #4ade80' : '0 0 6px #fbbf24';
+    }
+    if (wsUrl) {
+      wsChip.title = connected ? `Connected to ${wsUrl}` : `Disconnected (${wsUrl})`;
+    }
   }
 
   document.addEventListener('DOMContentLoaded', async () => {
@@ -372,11 +391,11 @@
     const gapSliderEl = document.getElementById('gapSlider');
 
     const onHSlider = (e) => {
-      document.getElementById('hVal').textContent = `${e.target.value}%`;
+      document.getElementById('hVal').textContent = `${e.target.value}px`;
       saveLayoutPrefs();
     };
     const onVSlider = (e) => {
-      document.getElementById('vVal').textContent = `${e.target.value}%`;
+      document.getElementById('vVal').textContent = `${e.target.value}px`;
       saveLayoutPrefs();
     };
     const onGapSlider = (e) => {
@@ -641,6 +660,7 @@
     });
     document.getElementById('settingsForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const wsInput = document.getElementById('setWsUrl').value.trim();
       const nextSettings = {
         notifyOnCaptcha: document.getElementById('setNotifyCaptcha').checked,
         closeOnCaptcha: document.getElementById('setCloseCaptcha').checked,
@@ -649,7 +669,8 @@
         typingSpeed: document.getElementById('setTypingSpeed').value,
         humanizeTyping: document.getElementById('setHumanize').checked,
         totpMaxRetries: Number(document.getElementById('setTotpRetries').value || 3),
-        wsUrl: document.getElementById('setWsUrl').value.trim()
+        wsUrl: wsInput,
+        wsUrlManual: Boolean(wsInput && wsInput !== (SET?.DEFAULTS?.wsUrl || 'ws://127.0.0.1:8080'))
       };
       await SET.save(nextSettings);
       await sendMsg({ action: 'UPDATE_AUTOMATION_SETTINGS', settings: nextSettings });
@@ -657,12 +678,18 @@
       dlg.close();
     });
 
+    let tabRefreshTimer = null;
     if (hasChromeRuntime() && chrome.runtime.onMessage) {
       chrome.runtime.onMessage.addListener((msg) => {
         if (msg.action === 'VERIFICATION_STATUS_UPDATE') {
           currentStatuses = msg.statuses || {};
           renderHighlightedIds(loginIds, false);
           refreshOpenTabs();
+        } else if (msg.action === 'TABS_CHANGED') {
+          clearTimeout(tabRefreshTimer);
+          tabRefreshTimer = setTimeout(() => refreshOpenTabs(), 150);
+        } else if (msg.action === 'WS_STATUS_CHANGED') {
+          updateWsChip(Boolean(msg.connected), msg.wsUrl);
         }
       });
     }
@@ -671,11 +698,9 @@
     if (curSettings.standaloneProxy) {
       document.getElementById('standaloneProxyInput').value = curSettings.standaloneProxy;
     }
-    const wsChip = document.getElementById('wsChip');
-    if (wsChip && hasChromeRuntime()) {
+    if (hasChromeRuntime()) {
       const wsSt = await sendMsg({ action: 'GET_WS_STATUS' }).catch(() => null);
-      const label = wsChip.querySelector('span:last-child');
-      if (label) label.textContent = wsSt?.connected ? 'Active' : 'Standby';
+      updateWsChip(Boolean(wsSt?.connected), wsSt?.wsUrl);
     }
     const vs = await sendMsg({ action: 'GET_VERIFICATION_STATUSES' });
     if (vs?.statuses) currentStatuses = vs.statuses;

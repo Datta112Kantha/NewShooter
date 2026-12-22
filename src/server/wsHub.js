@@ -105,9 +105,13 @@ class WsClient {
     this.socket = socket;
     this.role = role; // 'agent' | 'dashboard'
     this.meta = meta;
+    this.clientId = null;
     this.accountId = null;
     this.email = null;
     this.tabId = null;
+    this.tabKeys = new Set();
+    this.accountIds = new Set();
+    this.emails = new Set();
     this.alive = true;
     this.closed = false;
   }
@@ -156,6 +160,8 @@ class WsHub {
     this.browserManager = options.browserManager || null;
     this.clients = new Set();
     this.agentsByAccount = new Map(); // accountId -> WsClient
+    this.agentsByTabKey = new Map();  // tabKey -> WsClient
+    this.agentsByClientId = new Map(); // clientId -> WsClient
     this.onTaskEvent = options.onTaskEvent || (() => {});
     this._pingTimer = setInterval(() => {
       for (const c of this.clients) {
@@ -299,6 +305,10 @@ class WsHub {
       }
     });
 
+    socket.on('end', () => {
+      client.close(1001);
+      this._removeClient(client);
+    });
     socket.on('close', () => this._removeClient(client));
     socket.on('error', () => this._removeClient(client));
 
@@ -316,23 +326,101 @@ class WsHub {
     }
   }
 
-  _removeClient(client) {
-    if (!this.clients.has(client)) return;
-    this.clients.delete(client);
-    if (client.accountId && this.agentsByAccount.get(client.accountId) === client) {
-      this.agentsByAccount.delete(client.accountId);
-      const tab = Object.values(this.store.state.onlineTabs).find((t) => t.accountId === client.accountId);
-      if (tab) {
-        this.store.upsertOnlineTab({ ...tab, isActive: false, status: 'Offline' });
-        this.broadcastDashboards({ type: 'TABS_UPDATED', onlineTabs: this.store.listOnlineTabs() });
+  _bindClientToTab(client, { tabKey, accountId, email } = {}) {
+    if (!client) return;
+    if (tabKey) {
+      client.tabKeys.add(tabKey);
+      this.agentsByTabKey.set(tabKey, client);
+    }
+    if (accountId) {
+      client.accountIds.add(accountId);
+      this.agentsByAccount.set(accountId, client);
+    }
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (cleanEmail && !/login pending|pending login|unauth/.test(cleanEmail)) {
+      client.emails.add(cleanEmail);
+      if (!client.email) client.email = email;
+      if (!this.agentsByAccount.has(cleanEmail)) {
+        this.agentsByAccount.set(cleanEmail, client);
       }
     }
   }
 
-  _updateTabsFromAgent(client, tabsList) {
+  _findTabForMessage(client, msg = {}) {
+    const online = this.store.state.onlineTabs;
+    const resolvedClientId = String(msg.clientId || client?.clientId || '').trim();
+    if (msg.tabKey && online[msg.tabKey]) return online[msg.tabKey];
+    if (resolvedClientId && msg.tabId !== undefined && msg.tabId !== null) {
+      const exactKey = `${resolvedClientId}:tab_${msg.tabId}`;
+      if (online[exactKey]) return online[exactKey];
+      const byClientAndTab = Object.values(online).find(
+        (t) => String(t.clientId || '') === resolvedClientId && Number(t.tabId) === Number(msg.tabId)
+      );
+      if (byClientAndTab) return byClientAndTab;
+    }
+    const targetAccId = msg.accountId || client?.accountId;
+    const targetEmail = String(msg.email || client?.email || '').toLowerCase();
+    return Object.values(online).find(
+      (t) => (targetAccId && t.accountId === targetAccId)
+        || (msg.tabId !== undefined && msg.tabId !== null && Number(t.tabId) === Number(msg.tabId) && (!resolvedClientId || !t.clientId || t.clientId === resolvedClientId))
+        || (targetEmail && String(t.email || '').toLowerCase() === targetEmail)
+    );
+  }
+
+  _removeClient(client) {
+    if (!this.clients.has(client)) return;
+    this.clients.delete(client);
+    if (client.clientId && this.agentsByClientId.get(client.clientId) === client) {
+      this.agentsByClientId.delete(client.clientId);
+    }
+
+    const keysToOffline = new Set(client.tabKeys || []);
+    const accountIdsToClean = new Set(client.accountIds || []);
+    if (client.accountId) accountIdsToClean.add(client.accountId);
+
+    for (const tk of keysToOffline) {
+      if (this.agentsByTabKey.get(tk) === client) {
+        this.agentsByTabKey.delete(tk);
+      }
+    }
+    for (const accId of accountIdsToClean) {
+      if (this.agentsByAccount.get(accId) === client) {
+        this.agentsByAccount.delete(accId);
+      }
+    }
+    for (const em of (client.emails || [])) {
+      if (this.agentsByAccount.get(em) === client) {
+        this.agentsByAccount.delete(em);
+      }
+    }
+
+    let changed = false;
+    for (const [k, tab] of Object.entries(this.store.state.onlineTabs)) {
+      const ownedByKey = keysToOffline.has(k);
+      const ownedByClient = Boolean(client.clientId && tab.clientId === client.clientId);
+      const ownedByLegacyAccount = Boolean(!client.clientId && client.accountId && tab.accountId === client.accountId);
+      if (ownedByKey || ownedByClient || ownedByLegacyAccount) {
+        this.store.upsertOnlineTab({ ...tab, tabKey: k, isActive: false, status: 'Offline' });
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.broadcastDashboards({ type: 'TABS_UPDATED', onlineTabs: this.store.listOnlineTabs() });
+    }
+  }
+
+  _updateTabsFromAgent(client, tabsList, { isSnapshot = false, clientId = null } = {}) {
     if (!Array.isArray(tabsList)) return;
+    const resolvedClientId = String(clientId || client?.clientId || '').trim();
+    if (resolvedClientId) {
+      client.clientId = resolvedClientId;
+      this.agentsByClientId.set(resolvedClientId, client);
+    }
+
+    const seenKeys = new Set();
+
     for (const t of tabsList) {
-      const extractedEmail = extractEmail(t.email) || extractEmail(t.title) || extractEmail(t.url) || extractEmail(t.tabName) || extractEmail(client.email) || '';
+      const extractedEmail = extractEmail(t.email) || extractEmail(t.title) || extractEmail(t.url) || extractEmail(t.tabName) || '';
       const isLoginStage = t.status === 'login_pending'
         || /login|pending|unauth/i.test(String(t.status || ''))
         || /login|pending|unauth/i.test(String(t.email || ''))
@@ -340,7 +428,17 @@ class WsHub {
 
       const rawEmail = extractedEmail || (isLoginStage ? (t.email || 'Login Pending') : (t.email || ''));
       const resolvedProvider = t.provider || detectProvider(extractedEmail || rawEmail, t.url, t.provider);
-      const accId = t.accountId || (client.accountId && !client.accountId.startsWith('ext_') ? client.accountId : null) || (extractedEmail || `tab_${t.tabId || 0}`);
+      const tabClientId = String(t.clientId || resolvedClientId || '').trim();
+      const tabKeyDefault = t.tabId
+        ? (tabClientId ? `${tabClientId}:tab_${t.tabId}` : `tab_${t.tabId}`)
+        : `${(t.accountId || extractedEmail || tabClientId || 'ext')}:0`;
+      const targetKey = t.key || t.tabKey || tabKeyDefault;
+
+      const accId = t.accountId
+        || (extractedEmail || (tabClientId && t.tabId ? `${tabClientId}:tab_${t.tabId}` : null))
+        || (client.accountId && !client.accountId.startsWith('ext_') && !client.accountId.startsWith('prof_') ? client.accountId : null)
+        || `tab_${t.tabId || 0}`;
+
       if (extractedEmail && !client.email) {
         client.email = extractedEmail;
       }
@@ -373,11 +471,10 @@ class WsHub {
       const finalProvider = resolvedProvider || inherited.provider || account?.provider || 'gmail';
       const finalStatus = isLoginStage ? (t.status || 'login_pending') : (t.status || 'Idle');
 
-      const targetKey = t.key || t.tabKey || (t.tabId ? `tab_${t.tabId}` : `${accId || 'ext'}:0`);
-
-      this.store.upsertOnlineTab({
+      const storedTab = this.store.upsertOnlineTab({
         tabKey: targetKey,
         key: targetKey,
+        clientId: tabClientId,
         tabId: t.tabId ?? 0,
         windowId: t.windowId ?? t.window ?? undefined,
         accountId: accId,
@@ -397,7 +494,38 @@ class WsHub {
         isBlocked: Boolean(t.isBlocked),
         isActive: true
       });
+
+      seenKeys.add(storedTab.key);
+      this._bindClientToTab(client, {
+        tabKey: storedTab.key,
+        accountId: storedTab.accountId,
+        email: storedTab.email
+      });
     }
+
+    // Prune closed browser tabs (tabId > 0) owned by this profile when a full snapshot arrives;
+    // preserve RPA placeholder/registered rows (tabId === 0) until replaced by a real tab or disconnect.
+    if (isSnapshot && resolvedClientId) {
+      let pruned = false;
+      for (const oldKey of Array.from(client.tabKeys)) {
+        if (seenKeys.has(oldKey)) continue;
+        const existing = this.store.state.onlineTabs[oldKey];
+        if (!existing) {
+          client.tabKeys.delete(oldKey);
+          continue;
+        }
+        if (Number(existing.tabId) > 0 && String(existing.clientId || '') === resolvedClientId) {
+          delete this.store.state.onlineTabs[oldKey];
+          client.tabKeys.delete(oldKey);
+          if (this.agentsByTabKey.get(oldKey) === client) {
+            this.agentsByTabKey.delete(oldKey);
+          }
+          pruned = true;
+        }
+      }
+      if (pruned) this.store.save();
+    }
+
     this.broadcastDashboards({ type: 'TABS_UPDATED', onlineTabs: this.store.listOnlineTabs() });
   }
 
@@ -422,24 +550,30 @@ class WsHub {
 
     if (type === 'PONG_TABS' || type === 'TAB_UPDATE' || type === 'TABS_UPDATE' || type === 'PING_TABS_RESPONSE' || type === 'PING_TABS_REPLY' || type === 'TABS_STATUS') {
       client.alive = true;
+      const incomingClientId = msg.clientId || client.clientId || null;
       if (Array.isArray(msg.tabs)) {
-        this._updateTabsFromAgent(client, msg.tabs);
+        this._updateTabsFromAgent(client, msg.tabs, { isSnapshot: true, clientId: incomingClientId });
       } else if (msg.tab && typeof msg.tab === 'object') {
-        this._updateTabsFromAgent(client, [msg.tab]);
+        this._updateTabsFromAgent(client, [msg.tab], { isSnapshot: false, clientId: incomingClientId });
       } else if (msg.tabId !== undefined) {
-        this._updateTabsFromAgent(client, [msg]);
+        this._updateTabsFromAgent(client, [msg], { isSnapshot: false, clientId: incomingClientId });
       }
       return;
     }
 
     if (type === 'REGISTER_AGENT' || type === 'HELLO') {
+      if (msg.clientId) {
+        client.clientId = String(msg.clientId).trim();
+        this.agentsByClientId.set(client.clientId, client);
+      }
       const detectedEmail = msg.email || extractEmail(msg.tabName) || extractEmail(msg.title) || extractEmail(msg.url) || '';
       const provider = msg.isYahoo ? 'yahoo' : (msg.isIcloud ? 'icloud' : (msg.provider || detectProvider(detectedEmail, msg.url)));
-      const accountId = msg.accountId || (detectedEmail || `ext_${client.id}`);
+      const accountId = msg.accountId || (detectedEmail || client.clientId || `ext_${client.id}`);
       client.accountId = accountId;
       client.email = detectedEmail || msg.email || '';
       client.tabId = msg.tabId ?? client.tabId;
       this.agentsByAccount.set(accountId, client);
+      client.accountIds.add(accountId);
 
       let account = this.store.getAccount(accountId) || (client.email ? this.store.getAccount(client.email) : null);
       if (!account && client.email) {
@@ -457,13 +591,14 @@ class WsHub {
 
       if (finalEmail || account || msg.tabId !== undefined) {
         const existingForAccount = Object.values(this.store.state.onlineTabs).find(
-          (t) => t.accountId === resolvedAccId || t.accountId === accountId || (msg.tabId !== undefined && t.tabId === msg.tabId)
+          (t) => t.accountId === resolvedAccId || t.accountId === accountId || (msg.tabId !== undefined && t.tabId === msg.tabId && (!client.clientId || !t.clientId || t.clientId === client.clientId))
         );
         const targetKey = (!msg.tabId && existingForAccount)
           ? existingForAccount.key
-          : `${resolvedAccId}:${msg.tabId || 0}`;
-        this.store.upsertOnlineTab({
+          : (client.clientId && msg.tabId ? `${client.clientId}:tab_${msg.tabId}` : `${resolvedAccId}:${msg.tabId || 0}`);
+        const savedTab = this.store.upsertOnlineTab({
           tabKey: targetKey,
+          clientId: client.clientId || '',
           tabId: msg.tabId ?? existingForAccount?.tabId ?? 0,
           accountId: resolvedAccId,
           email: finalEmail || existingForAccount?.email || '',
@@ -474,6 +609,7 @@ class WsHub {
           ip: msg.outboundIp || account?.outboundIp || existingForAccount?.ip || '127.0.0.1',
           proxy: msg.proxy || account?.proxy || existingForAccount?.proxy || ''
         });
+        this._bindClientToTab(client, { tabKey: savedTab.key, accountId: resolvedAccId, email: savedTab.email });
       }
 
       client.sendJson({
@@ -481,6 +617,7 @@ class WsHub {
         ok: true,
         success: true,
         ts: Date.now(),
+        clientId: client.clientId || '',
         accountId: account ? account.id : accountId,
         email: account?.email || finalEmail || '',
         password: account?.password || '',
@@ -488,6 +625,7 @@ class WsHub {
         twoFa: account?.twoFa || '',
         proxy: account?.proxy || '',
         provider: account?.provider || finalProvider,
+        customTags: this.store.getTags(),
         automationSettings: this.store.state.automationSettings
       });
 
@@ -497,13 +635,12 @@ class WsHub {
 
     if (type === 'HEARTBEAT') {
       client.alive = true;
+      const incomingClientId = msg.clientId || client.clientId || null;
       if (Array.isArray(msg.tabs)) {
-        this._updateTabsFromAgent(client, msg.tabs);
+        this._updateTabsFromAgent(client, msg.tabs, { isSnapshot: true, clientId: incomingClientId });
       } else if (msg.tabId !== undefined) {
         // Native RelayWsClient single-tab heartbeat
-        const tab = Object.values(this.store.state.onlineTabs).find(
-          (t) => t.tabId === msg.tabId || (client.accountId && t.accountId === client.accountId)
-        );
+        const tab = this._findTabForMessage(client, msg);
         if (tab) {
           if (msg.inbox !== undefined) tab.inbox = Number(msg.inbox) || 0;
           if (msg.draft !== undefined) tab.draft = Number(msg.draft) || 0;
@@ -519,6 +656,7 @@ class WsHub {
           }
           tab.isActive = true;
           this.store.upsertOnlineTab(tab);
+          this._bindClientToTab(client, { tabKey: tab.key, accountId: tab.accountId, email: tab.email });
           this.broadcastDashboards({ type: 'TABS_UPDATED', onlineTabs: this.store.listOnlineTabs() });
         }
       }
@@ -527,9 +665,7 @@ class WsHub {
     }
 
     if (type === 'PROGRESS') {
-      const tab = Object.values(this.store.state.onlineTabs).find(
-        (t) => t.tabId === msg.tabId || (client.accountId && t.accountId === client.accountId)
-      );
+      const tab = this._findTabForMessage(client, msg);
       if (tab) {
         tab.sent = Number(msg.sent) || tab.sent;
         tab.status = msg.done ? 'Completed' : `Sending (${msg.sent}/${msg.total || '?'})`;
@@ -549,9 +685,7 @@ class WsHub {
     }
 
     if (type === 'RECALL') {
-      const tab = Object.values(this.store.state.onlineTabs).find(
-        (t) => t.tabId === msg.tabId || (client.accountId && t.accountId === client.accountId)
-      );
+      const tab = this._findTabForMessage(client, msg);
       if (tab && msg.data) {
         if (msg.data.status) tab.status = msg.data.status;
         this.store.upsertOnlineTab(tab);
@@ -561,12 +695,16 @@ class WsHub {
     }
 
     if (type === 'AGENT_INBOX_READY') {
+      const resolvedClientId = String(msg.clientId || client.clientId || '').trim();
+      if (resolvedClientId) {
+        client.clientId = resolvedClientId;
+        this.agentsByClientId.set(resolvedClientId, client);
+      }
       const linked = this.store.getAccount(msg.accountId || msg.email);
-      const accountId = linked?.id || client.accountId || msg.accountId || msg.email || client.id;
-      client.accountId = accountId;
-      client.email = msg.email || linked?.email || client.email;
+      const accountId = linked?.id || msg.accountId || msg.email || client.accountId || client.id;
+      if (!client.accountId) client.accountId = accountId;
+      if (!client.email && (msg.email || linked?.email)) client.email = msg.email || linked.email;
       client.tabId = msg.tabId ?? client.tabId;
-      this.agentsByAccount.set(accountId, client);
 
       let inherited = {};
       if (msg.tabId) {
@@ -578,8 +716,13 @@ class WsHub {
         }
       }
 
-      this.store.upsertOnlineTab({
-        tabKey: `${accountId}:${msg.tabId || 0}`,
+      const targetKey = (resolvedClientId && msg.tabId)
+        ? `${resolvedClientId}:tab_${msg.tabId}`
+        : `${accountId}:${msg.tabId || 0}`;
+
+      const savedTab = this.store.upsertOnlineTab({
+        tabKey: targetKey,
+        clientId: resolvedClientId,
         tabId: msg.tabId || 0,
         accountId,
         email: msg.email || linked?.email || inherited.email || '',
@@ -598,10 +741,11 @@ class WsHub {
         ip: msg.outboundIp || linked?.outboundIp || inherited.ip || undefined,
         proxy: linked?.proxy || inherited.proxy
       });
+      this._bindClientToTab(client, { tabKey: savedTab.key, accountId, email: savedTab.email });
       this.broadcastDashboards({ type: 'TABS_UPDATED', onlineTabs: this.store.listOnlineTabs() });
       if (typeof this.onInboxReady === 'function') {
         try {
-          const freshTab = this.store.state.onlineTabs[`${accountId}:${msg.tabId || 0}`]
+          const freshTab = this.store.state.onlineTabs[savedTab.key]
             || Object.values(this.store.state.onlineTabs).find((t) => t.accountId === accountId);
           this.onInboxReady(accountId, freshTab);
         } catch (e) {
@@ -612,13 +756,7 @@ class WsHub {
     }
 
     if (type === 'TASK_STATUS_UPDATE' || type === 'DISPATCH_RESULT') {
-      const targetAccId = msg.accountId || client.accountId;
-      const targetEmail = String(msg.email || client.email || '').toLowerCase();
-      const tab = Object.values(this.store.state.onlineTabs).find(
-        (t) => (targetAccId && t.accountId === targetAccId)
-          || (msg.tabId && t.tabId === msg.tabId)
-          || (targetEmail && String(t.email || '').toLowerCase() === targetEmail)
-      );
+      const tab = this._findTabForMessage(client, msg);
       if (tab) {
         const isDone = msg.status === 'SENT' || msg.status === 'COMPLETED';
         const isErr = msg.status === 'FAILED' || msg.status === 'ERROR' || msg.status === 'BLOCKED';
@@ -649,13 +787,7 @@ class WsHub {
     }
 
     if (type === 'FOLDER_COUNTS_RESULT') {
-      const targetAccId = msg.accountId || client.accountId;
-      const targetEmail = String(msg.email || client.email || '').toLowerCase();
-      const tab = Object.values(this.store.state.onlineTabs).find(
-        (t) => (targetAccId && t.accountId === targetAccId)
-          || (msg.tabId && t.tabId === msg.tabId)
-          || (targetEmail && String(t.email || '').toLowerCase() === targetEmail)
-      );
+      const tab = this._findTabForMessage(client, msg);
       if (tab) {
         this.store.upsertOnlineTab({
           ...tab,
@@ -672,13 +804,7 @@ class WsHub {
     }
 
     if (type === 'VERIFICATION_STATUS' || type === 'AGENT_ALERT') {
-      const accountId = msg.accountId || client.accountId;
-      const targetEmail = String(msg.email || client.email || '').toLowerCase();
-      const tab = Object.values(this.store.state.onlineTabs).find(
-        (t) => (accountId && t.accountId === accountId)
-          || (msg.tabId && t.tabId === msg.tabId)
-          || (targetEmail && String(t.email || '').toLowerCase() === targetEmail)
-      );
+      const tab = this._findTabForMessage(client, msg);
       if (tab) {
         const fatal = msg.severity === 'fatal'
           || msg.severity === 'blocked'
@@ -809,7 +935,15 @@ class WsHub {
     });
   }
 
-  isAccountConnected(accountId) {
+  isAccountConnected(accountId, tabKey = null, clientId = null) {
+    if (tabKey) {
+      const byTab = this.agentsByTabKey.get(tabKey);
+      if (byTab && !byTab.closed && !byTab.socket?.destroyed) return true;
+    }
+    if (clientId) {
+      const byClient = this.agentsByClientId.get(clientId);
+      if (byClient && !byClient.closed && !byClient.socket?.destroyed) return true;
+    }
     if (!accountId) return false;
     const exact = this.agentsByAccount.get(accountId);
     if (exact && !exact.closed && !exact.socket?.destroyed) return true;
@@ -821,8 +955,10 @@ class WsHub {
       const cEmail = String(c.email || '').toLowerCase();
       if (
         c.accountId === accountId ||
-        (targetLower && cEmail === targetLower) ||
-        (accEmail && cEmail === accEmail)
+        c.accountIds?.has(accountId) ||
+        (tabKey && c.tabKeys?.has(tabKey)) ||
+        (targetLower && (cEmail === targetLower || c.emails?.has(targetLower))) ||
+        (accEmail && (cEmail === accEmail || c.emails?.has(accEmail)))
       ) {
         return true;
       }
@@ -830,25 +966,61 @@ class WsHub {
     return false;
   }
 
-  sendToAccount(accountId, payload) {
-    const exact = this.agentsByAccount.get(accountId);
-    if (exact && !exact.closed && !exact.socket.destroyed && exact.sendJson(payload)) return true;
-    const acc = this.store.getAccount(accountId);
-    const accEmail = acc?.email ? acc.email.toLowerCase() : '';
+  sendToTab(target, payload) {
+    const t = target || {};
+    const tabKey = t.tabKey || t.key || payload?.tabKey || null;
+    const clientId = t.clientId || payload?.clientId || null;
+    const accountId = t.accountId || payload?.accountId || null;
+    const email = t.email || payload?.email || '';
+
+    // 1. Exact tabKey match (supports multiple tabs per Chrome profile & multiple Chrome profiles)
+    if (tabKey) {
+      const byTab = this.agentsByTabKey.get(tabKey);
+      if (byTab && !byTab.closed && !byTab.socket?.destroyed && byTab.sendJson(payload)) return true;
+    }
+
+    // 2. Exact profile clientId match
+    if (clientId) {
+      const byClient = this.agentsByClientId.get(clientId);
+      if (byClient && !byClient.closed && !byClient.socket?.destroyed && byClient.sendJson(payload)) return true;
+    }
+
+    // 3. Exact accountId match
+    if (accountId) {
+      const exact = this.agentsByAccount.get(accountId);
+      if (exact && !exact.closed && !exact.socket?.destroyed && exact.sendJson(payload)) return true;
+    }
+
+    // 4. Scan connected agents by accountIds, tabKeys, emails
+    const acc = accountId ? this.store.getAccount(accountId) : null;
+    const accEmail = (acc?.email || email || '').toLowerCase();
     const targetLower = String(accountId || '').toLowerCase();
-    // Fallback: broadcast to connected agents matching email or accountId
     for (const c of this.clients) {
-      if (c.role !== 'agent' || c.closed || c.socket.destroyed) continue;
+      if (c.role !== 'agent' || c.closed || c.socket?.destroyed) continue;
       const cEmail = String(c.email || '').toLowerCase();
       if (
-        c.accountId === accountId ||
-        (targetLower && cEmail === targetLower) ||
-        (accEmail && cEmail === accEmail)
+        (tabKey && c.tabKeys?.has(tabKey)) ||
+        (clientId && c.clientId === clientId) ||
+        (accountId && (c.accountId === accountId || c.accountIds?.has(accountId))) ||
+        (targetLower && (cEmail === targetLower || c.emails?.has(targetLower))) ||
+        (accEmail && (cEmail === accEmail || c.emails?.has(accEmail)))
       ) {
         if (c.sendJson(payload)) return true;
       }
     }
     return false;
+  }
+
+  sendToAccount(accountId, payload) {
+    return this.sendToTab(
+      {
+        tabKey: payload?.tabKey,
+        clientId: payload?.clientId,
+        accountId,
+        email: payload?.email
+      },
+      payload
+    );
   }
 
   broadcastAgents(payload) {

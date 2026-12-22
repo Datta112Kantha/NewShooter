@@ -342,15 +342,21 @@ function processTags(recipientEmail, payload, options = {}) {
   }
 
   const rangeCache = cache ? cache.ranges : {};
-  const escapedKeys = Object.keys(resolvedMap).map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  const tagRegex = new RegExp([...escapedKeys, '\\{random_digit\\}', '\\{digit\\}', '\\{\\s*\\d+\\s*-\\s*\\d+\\s*\\}'].join('|'), 'g');
+  const lowerMap = {};
+  for (const [k, v] of Object.entries(resolvedMap)) {
+    lowerMap[k.toLowerCase()] = v;
+  }
 
   function replaceToken(tok) {
-    if (tok === '{random_digit}' || tok === '{digit}') {
+    const lower = tok.toLowerCase();
+    if (lower === '{random_digit}' || lower === '{digit}') {
       return String(randInt(0, 9));
     }
     if (Object.prototype.hasOwnProperty.call(resolvedMap, tok)) {
       return resolvedMap[tok];
+    }
+    if (Object.prototype.hasOwnProperty.call(lowerMap, lower)) {
+      return lowerMap[lower];
     }
     const rangeMatch = tok.match(/^\{\s*(\d+)\s*-\s*(\d+)\s*\}$/);
     if (rangeMatch) {
@@ -380,7 +386,7 @@ function processTags(recipientEmail, payload, options = {}) {
         return `__NEWSHOOTER_CSS_${idx}__`;
       });
       safeStr = resolveSpintax(safeStr);
-      safeStr = safeStr.replace(tagRegex, replaceToken);
+      safeStr = safeStr.replace(/\{[^{}]+\}/g, replaceToken);
       for (let i = 0; i < styles.length; i++) {
         safeStr = safeStr.replace(`__NEWSHOOTER_CSS_${i}__`, styles[i]);
       }

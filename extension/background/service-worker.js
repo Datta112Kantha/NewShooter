@@ -21,14 +21,24 @@
  * ============================================================================
  */
 
-importScripts('../lib/totp.js', '../lib/verification.js', '../lib/automation-settings.js', '../lib/window-layout.js');
+importScripts('../lib/server-config.js', '../lib/totp.js', '../lib/verification.js', '../lib/automation-settings.js', '../lib/window-layout.js');
 
-const DEFAULT_WS_URL = 'ws://127.0.0.1:8080';
+const SERVER_CFG = self.BIN4RY_SERVER_CONFIG || {};
+const DEFAULT_WS_URL = SERVER_CFG.wsUrl || 'ws://127.0.0.1:8080';
+const DEFAULT_HTTP_URL = SERVER_CFG.httpUrl || DEFAULT_WS_URL.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
+const IS_BAKED_HOSTED = Boolean(
+  SERVER_CFG.baked ||
+  (DEFAULT_WS_URL && !/^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(DEFAULT_WS_URL))
+);
 const DEFAULT_STAGGER_ZOOM = 0.7;
 
 let ws = null;
 let currentWsUrl = '';
 let wsReconnectTimer = null;
+let wsReconnectAttempts = 0;
+let cachedClientId = '';
+let tabsSyncTimer = null;
+let lastMovedMailWindowId = null;
 let verificationPool = new self.Verification();
 let activeProxyAuth = null;
 let initPromise = null;
@@ -37,6 +47,56 @@ const pendingQueueTimers = new Set();
 const pendingWsRequests = new Map();
 const wsOpenWaiters = [];
 const scheduledZoomTabs = new Set();
+const cdpDetachTimers = new Map();
+
+async function getOrCreateClientId() {
+  if (cachedClientId) return cachedClientId;
+  try {
+    const stored = await chrome.storage.local.get(['relayClientId']);
+    if (stored && stored.relayClientId) {
+      cachedClientId = String(stored.relayClientId);
+      return cachedClientId;
+    }
+  } catch { }
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  cachedClientId = `prof_${hex}`;
+  try {
+    await chrome.storage.local.set({ relayClientId: cachedClientId });
+  } catch { }
+  return cachedClientId;
+}
+
+function broadcastPopupEvent(payload) {
+  try {
+    const p = chrome.runtime.sendMessage(payload);
+    if (p && typeof p.catch === 'function') p.catch(() => { });
+  } catch { }
+}
+
+function scheduleTabsSync(delayMs = 450) {
+  clearTimeout(tabsSyncTimer);
+  tabsSyncTimer = setTimeout(async () => {
+    tabsSyncTimer = null;
+    broadcastPopupEvent({ action: 'TABS_CHANGED', ts: Date.now() });
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        const [tabs, clientId] = await Promise.all([
+          queryMailAndLoginTabs(),
+          getOrCreateClientId()
+        ]);
+        await sendWs({
+          type: 'PONG_TABS',
+          clientId,
+          tabs,
+          total: tabs.length,
+          timestamp: Date.now()
+        });
+      } catch { }
+    }
+  }, delayMs);
+}
 
 function scheduleInitialTabZoom(tabId, zoomFactor = DEFAULT_STAGGER_ZOOM, { waitForNonBootstrap = false } = {}) {
   const numericTabId = Number(tabId);
@@ -369,10 +429,40 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     delete tabEmails[tabId];
     await setSession({ tabEmails });
   }
+  const detachTimer = cdpDetachTimers.get(tabId);
+  if (detachTimer) {
+    clearTimeout(detachTimer);
+    cdpDetachTimers.delete(tabId);
+  }
+  scheduleTabsSync(300);
+});
+
+chrome.tabs.onCreated?.addListener(() => {
+  scheduleTabsSync(450);
+});
+
+chrome.windows?.onBoundsChanged?.addListener(async (win) => {
+  if (!win || !win.id || (win.type && win.type !== 'normal') || win.state !== 'normal') return;
+  try {
+    const fullWin = await chrome.windows.get(win.id, { populate: true }).catch(() => null);
+    if (!fullWin || !fullWin.tabs) return;
+    const popupUrl = chrome.runtime.getURL('popup/popup.html');
+    if (fullWin.tabs.some((t) => (t.url || '').includes(popupUrl) || (t.url || '').includes('popup/popup.html'))) {
+      return;
+    }
+    if (fullWin.tabs.some((t) => MAIL_AND_LOGIN_URL_REGEX.test(t.url || t.pendingUrl || ''))) {
+      lastMovedMailWindowId = win.id;
+    }
+  } catch { }
 });
 
 chrome.debugger?.onDetach?.addListener(async (source) => {
   if (!source?.tabId) return;
+  const detachTimer = cdpDetachTimers.get(source.tabId);
+  if (detachTimer) {
+    clearTimeout(detachTimer);
+    cdpDetachTimers.delete(source.tabId);
+  }
   const ses = await getSession(['cdpLocks']);
   const locks = ses.cdpLocks || {};
   if (locks[source.tabId]) {
@@ -384,7 +474,19 @@ chrome.debugger?.onDetach?.addListener(async (source) => {
 // ── URL Bootstrap Detection (?rpa_account=...&rpa_email=...&rpa_ws=...) ──────
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   const urlStr = changeInfo.url || tab?.url;
-  if (urlStr) await extractRpaParamsFromUrl(urlStr, tabId);
+  if (urlStr) {
+    await extractRpaParamsFromUrl(urlStr, tabId);
+    // Automatically detach chrome.debugger once a tab enters webmail so the
+    // 38px "started debugging this browser" banner never crowds 500x400 Gmail windows.
+    if (WEBMAIL_PAGE_URL_REGEX.test(urlStr)) {
+      detachCdp(tabId).catch(() => { });
+    }
+  }
+  if (changeInfo.status === 'complete' || changeInfo.url || changeInfo.title) {
+    if (!urlStr || MAIL_AND_LOGIN_URL_REGEX.test(urlStr)) {
+      scheduleTabsSync(500);
+    }
+  }
 });
 
 // ── WebSocket Connection & Controller Bridge ─────────────────────────────────
@@ -396,10 +498,27 @@ function resolveWsOpenWaiters(ok) {
   }
 }
 
+async function resolveTargetWsUrl(explicitUrl) {
+  if (explicitUrl) return String(explicitUrl).trim();
+  const [settings, stored] = await Promise.all([
+    self.AutomationSettings.load(),
+    chrome.storage.local.get(['wsUrl'])
+  ]);
+  let candidate = stored.wsUrl || settings.wsUrl || DEFAULT_WS_URL;
+  // If this ZIP was downloaded from a hosted controller (e.g. Render) and storage
+  // only holds the legacy localhost default without a manual override, upgrade it.
+  if (
+    IS_BAKED_HOSTED &&
+    !settings.wsUrlManual &&
+    (!candidate || candidate === 'ws://127.0.0.1:8080')
+  ) {
+    candidate = DEFAULT_WS_URL;
+  }
+  return candidate;
+}
+
 async function connectWebSocket(explicitUrl) {
-  const settings = await self.AutomationSettings.load();
-  const stored = await chrome.storage.local.get(['wsUrl']);
-  const targetUrl = explicitUrl || stored.wsUrl || settings.wsUrl || DEFAULT_WS_URL;
+  const targetUrl = await resolveTargetWsUrl(explicitUrl);
 
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     if (currentWsUrl === targetUrl) return;
@@ -412,13 +531,16 @@ async function connectWebSocket(explicitUrl) {
     ws = new WebSocket(targetUrl);
   } catch {
     resolveWsOpenWaiters(false);
+    broadcastPopupEvent({ action: 'WS_STATUS_CHANGED', connected: false, wsUrl: currentWsUrl });
     scheduleReconnect();
     return;
   }
 
   ws.onopen = async () => {
     clearTimeout(wsReconnectTimer);
+    wsReconnectAttempts = 0;
     resolveWsOpenWaiters(true);
+    broadcastPopupEvent({ action: 'WS_STATUS_CHANGED', connected: true, wsUrl: currentWsUrl });
     await sendRegisterAgent();
     await sendHeartbeat();
   };
@@ -434,25 +556,28 @@ async function connectWebSocket(explicitUrl) {
   };
 
   ws.onerror = () => {
-    try { ws.close(); } catch { }
+    try { ws?.close(); } catch { }
   };
 
   ws.onclose = () => {
     ws = null;
     resolveWsOpenWaiters(false);
+    broadcastPopupEvent({ action: 'WS_STATUS_CHANGED', connected: false, wsUrl: currentWsUrl });
     scheduleReconnect();
   };
 }
 
 function scheduleReconnect() {
   clearTimeout(wsReconnectTimer);
-  wsReconnectTimer = setTimeout(() => connectWebSocket(), 3500);
+  wsReconnectAttempts = Math.min(wsReconnectAttempts + 1, 6);
+  const delayMs = Math.min(15000, 3000 + wsReconnectAttempts * 2000);
+  wsReconnectTimer = setTimeout(() => {
+    connectWebSocket().catch(() => { });
+  }, delayMs);
 }
 
 async function ensureWsConnected(explicitUrl, timeoutMs = 4000) {
-  const settings = await self.AutomationSettings.load();
-  const stored = await chrome.storage.local.get(['wsUrl']);
-  const targetUrl = explicitUrl || stored.wsUrl || settings.wsUrl || DEFAULT_WS_URL;
+  const targetUrl = await resolveTargetWsUrl(explicitUrl);
   if (ws && ws.readyState === WebSocket.OPEN && currentWsUrl === targetUrl) {
     return true;
   }
@@ -477,8 +602,9 @@ async function sendWsRequest(payload, timeoutMs = 30000) {
   if (!connected || !ws || ws.readyState !== WebSocket.OPEN) {
     throw new Error(`Controller WebSocket unreachable (${currentWsUrl || DEFAULT_WS_URL})`);
   }
+  const clientId = await getOrCreateClientId();
   const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const body = { ...payload, requestId };
+  const body = { clientId, ...payload, requestId };
   delete body.wsUrl;
 
   return new Promise((resolve, reject) => {
@@ -496,21 +622,25 @@ async function sendWs(payload) {
     await ensureWsConnected();
   }
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(payload));
+    const clientId = payload.clientId || await getOrCreateClientId();
+    ws.send(JSON.stringify({ clientId, ...payload }));
     return true;
   }
   return false;
 }
 
 async function sendRegisterAgent() {
-  const local = await chrome.storage.local.get(['rpa_account', 'rpa_email', 'rpa_proxy']);
-  if (!local.rpa_account && !local.rpa_email) return;
-  sendWs({
+  const [local, clientId] = await Promise.all([
+    chrome.storage.local.get(['rpa_account', 'rpa_email', 'rpa_proxy']),
+    getOrCreateClientId()
+  ]);
+  await sendWs({
     type: 'REGISTER_AGENT',
-    accountId: local.rpa_account || local.rpa_email,
+    clientId,
+    accountId: local.rpa_account || local.rpa_email || clientId,
     email: local.rpa_email || '',
     proxy: local.rpa_proxy || '',
-    provider: detectProviderFromEmail(local.rpa_email)
+    provider: local.rpa_email ? detectProviderFromEmail(local.rpa_email) : 'gmail'
   });
 }
 
@@ -594,8 +724,11 @@ async function queryMailAndLoginTabs() {
 }
 
 async function sendHeartbeat() {
-  const mailTabs = await queryMailAndLoginTabs();
-  sendWs({ type: 'HEARTBEAT', tabs: mailTabs });
+  const [mailTabs, clientId] = await Promise.all([
+    queryMailAndLoginTabs(),
+    getOrCreateClientId()
+  ]);
+  await sendWs({ type: 'HEARTBEAT', clientId, tabs: mailTabs });
 }
 
 const PROVIDER_MAIL_PATTERNS = {
@@ -641,16 +774,35 @@ async function handleControllerMessage(msg) {
   }
 
   if (type === 'REGISTER_SUCCESS') {
-    await chrome.storage.local.set({
-      rpa_account: msg.accountId || '',
-      rpa_email: msg.email || '',
-      rpa_password: msg.password || '',
-      rpa_recovery: msg.recovery || '',
-      rpa_twoFa: msg.twoFa || '',
-      rpa_provider: msg.provider || 'gmail'
-    });
+    const toStore = {};
+    const hasRealAccount = Boolean(
+      msg.email ||
+      msg.password ||
+      (msg.accountId && !String(msg.accountId).startsWith('prof_') && !String(msg.accountId).startsWith('ext_'))
+    );
+    if (hasRealAccount) {
+      toStore.rpa_account = msg.accountId || '';
+      toStore.rpa_email = msg.email || '';
+      toStore.rpa_password = msg.password || '';
+      toStore.rpa_recovery = msg.recovery || '';
+      toStore.rpa_twoFa = msg.twoFa || '';
+      toStore.rpa_provider = msg.provider || 'gmail';
+    }
+    if (msg.customTags && typeof msg.customTags === 'object') {
+      toStore.customTags = msg.customTags;
+    }
+    if (Object.keys(toStore).length > 0) {
+      await chrome.storage.local.set(toStore);
+    }
     if (msg.automationSettings) {
       await self.AutomationSettings.save(msg.automationSettings);
+    }
+    return;
+  }
+
+  if (type === 'TAGS_UPDATED') {
+    if (msg.customTags && typeof msg.customTags === 'object') {
+      await chrome.storage.local.set({ customTags: msg.customTags });
     }
     return;
   }
@@ -767,7 +919,45 @@ async function handleControllerMessage(msg) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const randJitter = (base, variation) => Math.max(0, base + (Math.random() * 2 - 1) * variation);
 
+async function detachCdp(tabId) {
+  const numericId = Number(tabId);
+  if (!Number.isInteger(numericId) || numericId <= 0) return;
+  const existingTimer = cdpDetachTimers.get(numericId);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    cdpDetachTimers.delete(numericId);
+  }
+  const ses = await getSession(['cdpLocks']);
+  const locks = ses.cdpLocks || {};
+  if (!locks[numericId]) return;
+  delete locks[numericId];
+  await setSession({ cdpLocks: locks });
+  await new Promise((resolve) => {
+    try {
+      chrome.debugger.detach({ tabId: numericId }, () => {
+        void chrome.runtime.lastError;
+        resolve();
+      });
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function scheduleCdpIdleDetach(tabId, delayMs = 8000) {
+  const numericId = Number(tabId);
+  if (!Number.isInteger(numericId) || numericId <= 0) return;
+  const existing = cdpDetachTimers.get(numericId);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    cdpDetachTimers.delete(numericId);
+    detachCdp(numericId).catch(() => { });
+  }, delayMs);
+  cdpDetachTimers.set(numericId, timer);
+}
+
 async function ensureCdpAttached(tabId) {
+  scheduleCdpIdleDetach(tabId);
   const ses = await getSession(['cdpLocks']);
   const locks = ses.cdpLocks || {};
   if (locks[tabId]) return;
@@ -870,16 +1060,20 @@ async function getLastMailWindowAnchor() {
     .sort((a, b) => (Number(a.id || 0) - Number(b.id || 0)));
 
   if (matching.length === 0) return null;
-  const last = matching[matching.length - 1];
-  return { left: last.left, top: last.top, count: matching.length };
+  // Prefer the mail window the user explicitly dragged/repositioned, else the last mail window
+  const movedAnchor = lastMovedMailWindowId
+    ? matching.find((w) => w.id === lastMovedMailWindowId && w.state === 'normal')
+    : null;
+  const chosen = movedAnchor || matching[matching.length - 1];
+  return { left: chosen.left, top: chosen.top, windowId: chosen.id, count: matching.length };
 }
 
 async function openTabsGrid({
   count,
   provider = 'gmail',
   accounts = [],
-  hGap = 20,
-  vGap = 20,
+  hGap = 10,
+  vGap = 10,
   hVal,
   vVal,
   stagger = true,
@@ -890,7 +1084,7 @@ async function openTabsGrid({
   availTop = 0,
   startUrls = [],
   baseX = 36,
-  baseY = 50,
+  baseY = 48,
   slotOffset,
   anchorToExisting = true,
   zoomFactor = DEFAULT_STAGGER_ZOOM
@@ -979,6 +1173,9 @@ async function openTabsGrid({
     opened.push({ windowId: win.id, tabId, left, top, width: w, height: h });
   }
 
+  // Clear explicit moved anchor after opening a batch so subsequent batches cascade from the new tail
+  lastMovedMailWindowId = null;
+
   await ensureKeepAliveAlarm();
 
   try {
@@ -990,6 +1187,7 @@ async function openTabsGrid({
         timestamp: Date.now()
       });
     }
+    broadcastPopupEvent({ action: 'TABS_CHANGED', ts: Date.now() });
   } catch (err) {
     console.warn('Failed to broadcast tabs after openTabsGrid:', err);
   }
@@ -1111,8 +1309,8 @@ async function startLoginQueue({
   accounts = [],
   gapSec = 4,
   assignExistingTabs = true,
-  hGap = 20,
-  vGap = 20,
+  hGap = 10,
+  vGap = 10,
   screenWidth,
   screenHeight,
   availLeft = 0,
@@ -1241,6 +1439,45 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!tabId) return sendResponse({ ok: false });
         await cdpTypeOrganic(tabId, msg.text);
         return sendResponse({ ok: true });
+
+      case 'CDP_DETACH':
+        if (tabId) await detachCdp(tabId);
+        return sendResponse({ ok: true });
+
+      case 'GET_CUSTOM_TAGS': {
+        const stored = await chrome.storage.local.get(['customTags', 'tagCounters']);
+        let customTags = (stored.customTags && typeof stored.customTags === 'object') ? stored.customTags : null;
+        if (!customTags || Object.keys(customTags).length === 0) {
+          try {
+            const wsTarget = await resolveTargetWsUrl();
+            const httpBase = wsTarget
+              .replace(/^wss:/i, 'https:')
+              .replace(/^ws:/i, 'http:')
+              .replace(/\/ws(\/.*)?$/i, '')
+              .replace(/\/+$/, '');
+            const resp = await fetch(`${httpBase || DEFAULT_HTTP_URL}/V3/relay.php`, { method: 'GET' });
+            if (resp.ok) {
+              const data = await resp.json().catch(() => null);
+              if (data && data.tags && typeof data.tags === 'object' && !Array.isArray(data.tags)) {
+                customTags = data.tags;
+                await chrome.storage.local.set({ customTags });
+              }
+            }
+          } catch { }
+        }
+        return sendResponse({
+          ok: true,
+          customTags: customTags || {},
+          tagCounters: stored.tagCounters || {}
+        });
+      }
+
+      case 'SAVE_TAG_COUNTERS': {
+        if (msg.tagCounters && typeof msg.tagCounters === 'object') {
+          await chrome.storage.local.set({ tagCounters: msg.tagCounters });
+        }
+        return sendResponse({ ok: true });
+      }
 
       case 'GENERATE_TOTP': {
         const code = await self.NewShooterTOTP.generateTOTP(msg.secret);
@@ -1624,6 +1861,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const popupUrl = chrome.runtime.getURL('popup/popup.html');
 
         const mailItems = [];
+        const winMetaById = new Map();
         for (const win of allWindows) {
           if (!win.tabs || win.tabs.length === 0) continue;
           if (win.tabs.some((t) => t.url && (t.url.startsWith(popupUrl) || t.url.includes('popup/popup.html')))) {
@@ -1634,6 +1872,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             if (MAIL_AND_LOGIN_URL_REGEX.test(u) || Boolean(pending[t.id])) {
               const emailMatch = t.title?.match(/[\w.-]+@[\w.-]+\.\w+/)?.[0] || '';
               const email = (emails[t.id] || pending[t.id]?.email || emailMatch || '').toLowerCase();
+              winMetaById.set(win.id, { left: win.left, top: win.top, state: win.state });
               mailItems.push({
                 windowId: win.id,
                 winState: win.state,
@@ -1661,6 +1900,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const availH = Math.max(520, Number(msg.screenHeight || 900));
         const count = mailItems.length;
         const uniqueWinCount = Math.max(1, new Set(mailItems.map((m) => m.windowId)).size);
+
+        // Preserve user's anchor window position if a normal (non-maximized) mail window exists
+        let reorderAnchor = null;
+        if (uniqueWinCount > 1) {
+          const preferredWinId = (lastMovedMailWindowId && winMetaById.has(lastMovedMailWindowId))
+            ? lastMovedMailWindowId
+            : Math.min(...Array.from(winMetaById.keys()));
+          const preferredMeta = winMetaById.get(preferredWinId);
+          if (preferredMeta && preferredMeta.state === 'normal' && Number.isFinite(preferredMeta.left) && Number.isFinite(preferredMeta.top)) {
+            reorderAnchor = { left: preferredMeta.left, top: preferredMeta.top };
+          }
+        }
+
         const positionedWindows = new Set();
         let winSlot = 0;
         const windowTabIndex = new Map();
@@ -1681,14 +1933,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             } else {
               const bounds = self.WindowLayout.computeStaggerWindowBounds({
                 slotIndex: winSlot,
+                ...(reorderAnchor ? { anchorLeft: reorderAnchor.left, anchorTop: reorderAnchor.top, includeAnchorAtSlotZero: true } : {}),
                 availLeft: msg.availLeft,
                 availTop: msg.availTop,
                 screenWidth: msg.screenWidth,
                 screenHeight: msg.screenHeight,
                 hVal: msg.hVal,
                 vVal: msg.vVal,
-                hGap: msg.hGap,
-                vGap: msg.vGap,
+                hGap: msg.hGap ?? 10,
+                vGap: msg.vGap ?? 10,
                 baseX: msg.baseX,
                 baseY: msg.baseY
               });
@@ -1719,6 +1972,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         const refreshedTabs = await queryMailAndLoginTabs();
         sendWs({ type: 'PONG_TABS', tabs: refreshedTabs, total: refreshedTabs.length, timestamp: Date.now() }).catch(() => { });
+        broadcastPopupEvent({ action: 'TABS_CHANGED', ts: Date.now() });
 
         return sendResponse({ ok: true, reordered: count });
       }
@@ -1744,33 +1998,84 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case 'LOGOUT_ALL_ACCOUNTS': {
         const domains = [
-          'google.com', 'gmail.com', 'accounts.google.com', 'mail.google.com',
+          'google.com', 'gmail.com', 'accounts.google.com', 'mail.google.com', 'myaccount.google.com', 'accounts.youtube.com',
           'live.com', 'login.live.com', 'microsoftonline.com', 'outlook.com', 'outlook.live.com', 'outlook.office.com', 'outlook.office365.com',
           'office.com', 'office365.com',
           'yahoo.com', 'login.yahoo.com', 'mail.yahoo.com'
         ];
+        const providerOrigins = [
+          'https://mail.google.com',
+          'https://accounts.google.com',
+          'https://myaccount.google.com',
+          'https://outlook.live.com',
+          'https://outlook.office.com',
+          'https://outlook.office365.com',
+          'https://login.live.com',
+          'https://login.microsoftonline.com',
+          'https://mail.yahoo.com',
+          'https://login.yahoo.com'
+        ];
+        const stores = await chrome.cookies.getAllCookieStores().catch(() => [{ id: undefined }]);
+        const storeIds = stores.length > 0 ? stores.map((s) => s.id) : [undefined];
         const seenCookies = new Set();
         let removed = 0;
-        for (const domain of domains) {
-          const list = await chrome.cookies.getAll({ domain }).catch(() => []);
-          const uniqueBatch = [];
-          for (const c of (list || [])) {
-            const key = `${c.storeId || ''}|${c.domain || ''}|${c.path || '/'}|${c.name || ''}`;
-            if (seenCookies.has(key)) continue;
-            seenCookies.add(key);
-            uniqueBatch.push(c);
+
+        for (const storeId of storeIds) {
+          for (const domain of domains) {
+            const baseQuery = { domain, ...(storeId ? { storeId } : {}) };
+            // Query both unpartitioned and CHIPS partitioned cookies (with safe fallback)
+            let list = [];
+            try {
+              const partList = await chrome.cookies.getAll({ ...baseQuery, partitionKey: {} });
+              if (Array.isArray(partList)) list = partList;
+            } catch {
+              list = await chrome.cookies.getAll(baseQuery).catch(() => []);
+            }
+            // Also fetch unpartitioned explicitly if partitionKey query returned empty
+            if (list.length === 0) {
+              list = await chrome.cookies.getAll(baseQuery).catch(() => []);
+            }
+
+            const uniqueBatch = [];
+            for (const c of (list || [])) {
+              const partKeyStr = c.partitionKey ? JSON.stringify(c.partitionKey) : '';
+              const key = `${c.storeId || ''}|${partKeyStr}|${c.domain || ''}|${c.path || '/'}|${c.name || ''}`;
+              if (seenCookies.has(key)) continue;
+              seenCookies.add(key);
+              uniqueBatch.push(c);
+            }
+
+            await Promise.all(uniqueBatch.map((c) => {
+              const proto = c.secure ? 'https' : 'http';
+              const host = String(c.domain || domain).replace(/^\./, '');
+              const url = `${proto}://${host}${c.path || '/'}`;
+              removed += 1;
+              const removeDetails = {
+                url,
+                name: c.name,
+                ...(c.storeId ? { storeId: c.storeId } : {}),
+                ...(c.partitionKey ? { partitionKey: c.partitionKey } : {})
+              };
+              return chrome.cookies.remove(removeDetails).catch(() => {
+                // Retry without partitionKey if Chromium rejects it
+                if (removeDetails.partitionKey) {
+                  delete removeDetails.partitionKey;
+                  return chrome.cookies.remove(removeDetails).catch(() => { });
+                }
+              });
+            }));
           }
-          await Promise.all(uniqueBatch.map((c) => {
-            const proto = c.secure ? 'https' : 'http';
-            const host = String(c.domain || domain).replace(/^\./, '');
-            const url = `${proto}://${host}${c.path || '/'}`;
-            removed += 1;
-            return chrome.cookies.remove({
-              url,
-              name: c.name,
-              ...(c.storeId ? { storeId: c.storeId } : {})
-            }).catch(() => { });
-          }));
+        }
+
+        // Clear provider origin site data (localStorage, indexedDB, cacheStorage, serviceWorkers)
+        // using browsingData permission while leaving unrelated origins untouched.
+        if (chrome.browsingData?.remove) {
+          try {
+            await chrome.browsingData.remove(
+              { origins: providerOrigins },
+              { localStorage: true, indexedDB: true, cacheStorage: true, serviceWorkers: true }
+            );
+          } catch { }
         }
 
         const tabs = await chrome.tabs.query({}).catch(() => []);
@@ -1779,11 +2084,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const url = t.url || t.pendingUrl || '';
           let targetLoginUrl = null;
           if (/mail\.google\.com|accounts\.google\.com|myaccount\.google\.com|gmail\.com/i.test(url)) {
-            targetLoginUrl = 'https://accounts.google.com/';
+            targetLoginUrl = 'https://accounts.google.com/Logout?continue=https%3A%2F%2Faccounts.google.com%2FServiceLogin%3Fservice%3Dmail';
           } else if (/outlook\.(live|office|office365)\.com|login\.live\.com|login\.microsoftonline\.com|live\.com/i.test(url)) {
-            targetLoginUrl = 'https://login.live.com/';
+            targetLoginUrl = 'https://login.live.com/logout.srf';
           } else if (/mail\.yahoo\.com|login\.yahoo\.com/i.test(url)) {
-            targetLoginUrl = 'https://login.yahoo.com/';
+            targetLoginUrl = 'https://login.yahoo.com/account/logout';
           }
           if (targetLoginUrl) {
             await chrome.tabs.update(t.id, { url: targetLoginUrl }).catch(() => { });
@@ -1795,9 +2100,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         pendingQueueTimers.clear();
         await chrome.alarms.clear('relay_login_queue').catch(() => { });
         await setSession({ pendingLogins: {}, tabEmails: {}, verificationStatuses: {}, tabLiveInfo: {}, loginQueue: null });
-        chrome.runtime.sendMessage({ action: 'VERIFICATION_STATUS_UPDATE', statuses: {} }).catch(() => { });
+        broadcastPopupEvent({ action: 'VERIFICATION_STATUS_UPDATE', statuses: {} });
         const refreshedTabs = await queryMailAndLoginTabs();
         sendWs({ type: 'PONG_TABS', tabs: refreshedTabs, total: refreshedTabs.length, timestamp: Date.now() }).catch(() => { });
+        broadcastPopupEvent({ action: 'TABS_CHANGED', ts: Date.now() });
 
         return sendResponse({ ok: true, removed, redirected });
       }
@@ -1824,7 +2130,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return sendResponse({
           ok: true,
           connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
-          wsUrl: currentWsUrl || DEFAULT_WS_URL
+          wsUrl: currentWsUrl || DEFAULT_WS_URL,
+          clientId: await getOrCreateClientId()
         });
 
       case 'LAUNCH_ISOLATED_ACCOUNTS': {

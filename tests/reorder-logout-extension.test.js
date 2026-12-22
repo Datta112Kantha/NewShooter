@@ -413,7 +413,7 @@ test('2. Reorder Tabs E2E: Title email sort, maximized window restore, multi-win
     for (const w of staggeredWins) {
       assert.equal(w.state, 'normal');
       assert.ok(w.width >= 480, `Staggered window width (${w.width}) must be >= 480`);
-      assert.ok(w.top >= 48, `Staggered window top (${w.top}) must be >= 48`);
+      assert.ok(w.top >= 20, `Staggered window top (${w.top}) must honor anchor (>= 20)`);
     }
     const staggerPositions = new Set(staggeredWins.map((w) => `${w.left},${w.top}`));
     assert.equal(staggerPositions.size, 3, `Expected 3 distinct staggered positions, got ${JSON.stringify(staggeredWins)}`);

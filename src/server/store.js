@@ -438,28 +438,31 @@ class RelayStore {
     const rawTabId = tabData.tabId;
     const hasTabId = rawTabId !== undefined && rawTabId !== null && rawTabId !== '' && rawTabId !== 0;
     const tabId = hasTabId ? (Number(rawTabId) || rawTabId) : undefined;
+    const clientId = String(tabData.clientId || '').trim();
 
-    // Normalize key to tab_${tabData.tabId} if tabId is provided
+    // Normalize key per (clientId, tabId) scope so multi-profile tabIds never collide
     let key;
     if (tabData.tabKey || tabData.key) {
       const explicit = String(tabData.tabKey || tabData.key);
       if (hasTabId && (explicit === String(tabId) || /^tab_\d+$/.test(explicit) || explicit === `ext:${tabId}`)) {
-        key = `tab_${tabId}`;
+        key = clientId ? `${clientId}:tab_${tabId}` : `tab_${tabId}`;
       } else {
         key = explicit;
       }
     } else if (hasTabId) {
-      key = `tab_${tabId}`;
+      key = clientId ? `${clientId}:tab_${tabId}` : `tab_${tabId}`;
     } else {
       key = String(tabData.accountId || tabData.email || 'tab_0');
     }
 
     let prev = this.state.onlineTabs[key] || {};
 
-    // Deduplicate by tabId: remove any existing entry in this.state.onlineTabs sharing the same tabId under a different key
+    // Deduplicate only within the same clientId scope so distinct Chrome profiles coexist
     if (hasTabId) {
       for (const [k, existing] of Object.entries(this.state.onlineTabs)) {
-        if (k !== key && existing && (existing.tabId === tabId || String(existing.tabId) === String(tabId))) {
+        if (!existing || k === key) continue;
+        const existingClientId = String(existing.clientId || '').trim();
+        if (existingClientId === clientId && (existing.tabId === tabId || String(existing.tabId) === String(tabId))) {
           if (!prev || Object.keys(prev).length === 0) {
             prev = existing;
           }
@@ -474,6 +477,7 @@ class RelayStore {
 
     const record = {
       key,
+      clientId: clientId || prev.clientId || '',
       tabId: tabId ?? prev.tabId ?? 0,
       windowId: tabData.windowId ?? prev.windowId ?? null,
       accountId: tabData.accountId ?? prev.accountId ?? (linkedAcc ? linkedAcc.id : key),
@@ -507,14 +511,15 @@ class RelayStore {
 
   listOnlineTabs() {
     const rawRows = Object.values(this.state.onlineTabs);
-    // Ensure records sharing the same tabId are never duplicated in the returned array
+    // Deduplicate only within the same (clientId, tabId) scope
     const seenTabIds = new Set();
     const rows = [];
     for (const r of rawRows) {
       const tid = (r.tabId !== undefined && r.tabId !== null && r.tabId !== 0 && r.tabId !== '') ? String(r.tabId) : null;
       if (tid) {
-        if (seenTabIds.has(tid)) continue;
-        seenTabIds.add(tid);
+        const scopeKey = `${String(r.clientId || '').trim()}|${tid}`;
+        if (seenTabIds.has(scopeKey)) continue;
+        seenTabIds.add(scopeKey);
       }
       rows.push(r);
     }
@@ -541,6 +546,11 @@ class RelayStore {
 
   removeOnlineTab(keyOrTabId) {
     const keyStr = String(keyOrTabId);
+    if (this.state.onlineTabs[keyStr]) {
+      delete this.state.onlineTabs[keyStr];
+      this.save();
+      return true;
+    }
     let removed = false;
     for (const [k, v] of Object.entries(this.state.onlineTabs)) {
       if (k === keyStr || String(v.tabId) === keyStr || `tab_${v.tabId}` === keyStr || (keyStr.startsWith('tab_') && String(v.tabId) === keyStr.slice(4)) || v.accountId === keyStr) {

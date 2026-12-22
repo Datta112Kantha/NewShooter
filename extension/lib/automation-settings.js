@@ -1,6 +1,13 @@
 (function (g) {
   'use strict';
 
+  const SERVER_CFG = g.BIN4RY_SERVER_CONFIG || {};
+  const DEFAULT_WS = SERVER_CFG.wsUrl || 'ws://127.0.0.1:8080';
+  const IS_BAKED_HOSTED = Boolean(
+    SERVER_CFG.baked ||
+    (DEFAULT_WS && !/^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(DEFAULT_WS))
+  );
+
   const DEFAULTS = {
     notifyOnCaptcha: true,
     closeOnCaptcha: false,
@@ -9,7 +16,8 @@
     typingSpeed: 'normal',
     humanizeTyping: true,
     totpMaxRetries: 3,
-    wsUrl: 'ws://127.0.0.1:8080',
+    wsUrl: DEFAULT_WS,
+    wsUrlManual: false,
     standaloneProxy: ''
   };
 
@@ -26,7 +34,18 @@
     return new Promise((resolve) => {
       try {
         chrome.storage.local.get([STORAGE_KEY], (res) => {
-          resolve({ ...DEFAULTS, ...(res && res[STORAGE_KEY]) });
+          const saved = (res && res[STORAGE_KEY]) || {};
+          const merged = { ...DEFAULTS, ...saved };
+          // If this ZIP was packed for a hosted server and the saved URL is just
+          // the legacy localhost default (not manually overridden), upgrade it.
+          if (
+            IS_BAKED_HOSTED &&
+            !saved.wsUrlManual &&
+            (!saved.wsUrl || saved.wsUrl === 'ws://127.0.0.1:8080')
+          ) {
+            merged.wsUrl = DEFAULT_WS;
+          }
+          resolve(merged);
         });
       } catch {
         resolve({ ...DEFAULTS });

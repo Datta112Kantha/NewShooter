@@ -138,7 +138,10 @@
       msgEl.textContent = `Circular dependency detected during playground evaluation: ${cyclePath.join(' → ')}`;
     }
 
-    // Predefined catalog tags replacement
+    // Random single digit tags
+    result = result.replace(/\{random_digit\}|\{digit\}/gi, () => String(Math.floor(Math.random() * 10)));
+
+    // Predefined catalog tags fallback replacement
     for (const tag of predefinedTags) {
       if (result.includes(tag.key)) {
         result = result.split(tag.key).join(tag.example || tag.key);
@@ -392,10 +395,48 @@
     });
   }
 
-  function updatePlayground() {
+  let playgroundSeq = 0;
+  let playgroundDebounce = null;
+  async function updatePlayground(immediate = false) {
     const input = document.getElementById('spintaxInput').value;
-    const out = evaluatePlayground(input);
-    document.getElementById('spintaxOutput').textContent = out;
+    const outputEl = document.getElementById('spintaxOutput');
+    if (!input || !input.trim()) {
+      outputEl.textContent = '';
+      return;
+    }
+
+    // Immediate local cycle check & responsive preview
+    const localPreview = evaluatePlayground(input);
+    const hasCycle = Boolean(findCycles(customTags));
+    if (hasCycle) {
+      outputEl.textContent = localPreview;
+      return;
+    }
+
+    const runServerPreview = async () => {
+      const seq = ++playgroundSeq;
+      try {
+        const resp = await C.apiJson('/api/tags/preview', {
+          method: 'POST',
+          body: JSON.stringify({ template: input, customTags })
+        });
+        if (seq === playgroundSeq && resp && typeof resp.output === 'string') {
+          outputEl.textContent = resp.output;
+        }
+      } catch {
+        if (seq === playgroundSeq) {
+          outputEl.textContent = localPreview;
+        }
+      }
+    };
+
+    clearTimeout(playgroundDebounce);
+    if (immediate) {
+      await runServerPreview();
+    } else {
+      outputEl.textContent = localPreview;
+      playgroundDebounce = setTimeout(runServerPreview, 180);
+    }
   }
 
   function openEditDialog(key, def) {
@@ -486,9 +527,9 @@
       updatePlayground();
     });
 
-    document.getElementById('spintaxInput').addEventListener('input', updatePlayground);
-    document.getElementById('testSpintaxBtn').addEventListener('click', () => {
-      updatePlayground();
+    document.getElementById('spintaxInput').addEventListener('input', () => updatePlayground(false));
+    document.getElementById('testSpintaxBtn').addEventListener('click', async () => {
+      await updatePlayground(true);
       C.showToast('Evaluated', 'Spintax expression evaluated', 'info');
     });
   });

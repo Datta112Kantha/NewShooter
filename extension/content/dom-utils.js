@@ -145,6 +145,26 @@
     target.dispatchEvent(new KeyboardEvent('keyup', eventInit));
   }
 
+  function pressEnter(el) {
+    const target = el || document.activeElement || document.body;
+    if (!target) return;
+    try { target.focus(); } catch {}
+    const init = {
+      key: 'Enter',
+      code: 'Enter',
+      keyCode: 13,
+      which: 13,
+      charCode: 13,
+      bubbles: true,
+      cancelable: true,
+      view: window
+    };
+    target.dispatchEvent(new KeyboardEvent('keydown', init));
+    target.dispatchEvent(new KeyboardEvent('keypress', init));
+    target.dispatchEvent(new KeyboardEvent('keyup', init));
+    target.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
   function decodeBase64Files(attachments = []) {
     const dt = new DataTransfer();
     for (const att of attachments) {
@@ -162,10 +182,12 @@
     sleep,
     isElementVisible,
     waitForElement,
+    readFieldValue,
     setNativeInputValue,
     simulateClick,
     cdpClickElement,
     simulateKeyPress,
+    pressEnter,
     typeOrganic,
     setSafeHtml,
     decodeBase64Files
