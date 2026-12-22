@@ -762,6 +762,48 @@ async function findTargetMailTab(msg) {
   return candidates[0];
 }
 
+function getMailDriverFileForTab(tab, fallbackProvider = 'gmail') {
+  const u = String(tab?.url || '').toLowerCase();
+  if (/outlook\.(live|office|office365)\.com/.test(u) || fallbackProvider === 'outlook') {
+    return 'content/outlook-driver.js';
+  }
+  if (/mail\.yahoo\.com/.test(u) || fallbackProvider === 'yahoo') {
+    return 'content/yahoo-driver.js';
+  }
+  return 'content/gmail-driver.js';
+}
+
+async function sendTabMessageWithReinject(tab, provider, message) {
+  const trySend = () => new Promise((resolve) => {
+    chrome.tabs.sendMessage(tab.id, message, (resp) => {
+      if (chrome.runtime.lastError) {
+        return resolve({ ok: false, error: chrome.runtime.lastError.message });
+      }
+      resolve({ ok: true, resp });
+    });
+  });
+
+  const first = await trySend();
+  if (first.ok) return first;
+
+  // If the extension was reloaded while mail tabs stayed open, their old content
+  // scripts are orphaned ("Receiving end does not exist"). Auto-reinject and retry.
+  if (chrome.scripting?.executeScript && /receiving end|could not establish|context invalidated/i.test(first.error || '')) {
+    try {
+      const driverFile = getMailDriverFileForTab(tab, provider);
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ['lib/tag-processor.js', 'content/dom-utils.js', driverFile]
+      });
+      await sleep(350);
+      return await trySend();
+    } catch (err) {
+      return { ok: false, error: err?.message || first.error };
+    }
+  }
+  return first;
+}
+
 async function handleControllerMessage(msg) {
   const type = String(msg.type || '').toUpperCase();
 
@@ -830,18 +872,21 @@ async function handleControllerMessage(msg) {
         }
       } catch (_) { }
     }
-    chrome.tabs.sendMessage(tab.id, { action: 'EXECUTE_DISPATCH', payload: msg }, (resp) => {
-      if (chrome.runtime.lastError) {
-        sendWs({
-          type: 'TASK_STATUS_UPDATE',
-          taskId: msg.taskId,
-          accountId: msg.accountId,
-          tabId: tab.id,
-          status: 'FAILED',
-          errorMessage: chrome.runtime.lastError.message
-        });
-      }
+    const delivery = await sendTabMessageWithReinject(tab, msg.provider || 'gmail', {
+      action: 'EXECUTE_DISPATCH',
+      payload: msg
     });
+    if (!delivery.ok) {
+      sendWs({
+        type: 'TASK_STATUS_UPDATE',
+        taskId: msg.taskId,
+        tabKey: msg.tabKey,
+        accountId: msg.accountId,
+        tabId: tab.id,
+        status: 'FAILED',
+        errorMessage: delivery.error || 'Failed to deliver message to mail tab'
+      });
+    }
     return;
   }
 
@@ -865,7 +910,7 @@ async function handleControllerMessage(msg) {
       tabs = await chrome.tabs.query({ url: ALL_MAIL_URL_PATTERNS });
     }
     for (const t of tabs) {
-      chrome.tabs.sendMessage(t.id, { action: 'FETCH_FOLDERS' }).catch(() => { });
+      await sendTabMessageWithReinject(t, detectProviderFromUrlOrEmail(t.url, ''), { action: 'FETCH_FOLDERS' });
     }
     return;
   }

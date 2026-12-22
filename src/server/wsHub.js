@@ -400,11 +400,17 @@ class WsHub {
       const ownedByClient = Boolean(client.clientId && tab.clientId === client.clientId);
       const ownedByLegacyAccount = Boolean(!client.clientId && client.accountId && tab.accountId === client.accountId);
       if (ownedByKey || ownedByClient || ownedByLegacyAccount) {
-        this.store.upsertOnlineTab({ ...tab, tabKey: k, isActive: false, status: 'Offline' });
+        const isLoginPending = tab.status === 'login_pending' || /login pending|pending login|unauth/i.test(String(tab.email || ''));
+        if (isLoginPending) {
+          delete this.store.state.onlineTabs[k];
+        } else {
+          this.store.upsertOnlineTab({ ...tab, tabKey: k, isActive: false, status: 'Offline' });
+        }
         changed = true;
       }
     }
     if (changed) {
+      this.store.save();
       this.broadcastDashboards({ type: 'TABS_UPDATED', onlineTabs: this.store.listOnlineTabs() });
     }
   }
@@ -494,6 +500,16 @@ class WsHub {
         isBlocked: Boolean(t.isBlocked),
         isActive: true
       });
+
+      // Clean up any stale pre-upgrade offline legacy row (clientId === '') sharing the same tabId
+      if (tabClientId && Number(storedTab.tabId) > 0) {
+        const legacyKey = `tab_${storedTab.tabId}`;
+        const legacy = this.store.state.onlineTabs[legacyKey];
+        if (legacy && !legacy.clientId && legacyKey !== storedTab.key) {
+          delete this.store.state.onlineTabs[legacyKey];
+          this.store.save();
+        }
+      }
 
       seenKeys.add(storedTab.key);
       this._bindClientToTab(client, {

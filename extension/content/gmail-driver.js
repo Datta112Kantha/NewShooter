@@ -114,20 +114,20 @@
       if (!looksLikeCompose) continue;
       if (findVisibleToField(pane)) return true;
 
-      // 1. Try explicit Maximize / Expand button on the minimized compose bar
+      // 1. Try explicit Maximize / Maximise / Expand button on the minimized compose bar
       const expandSelectors = [
-        'img[aria-label*="Maximize" i]',
-        'img[aria-label*="Expand" i]',
-        'img[aria-label*="Restore" i]',
-        '[data-tooltip*="Maximize" i]',
-        '[data-tooltip*="Expand" i]',
-        '[data-tooltip*="Full screen" i]',
-        'button[aria-label*="Maximize" i]',
-        'button[aria-label*="Expand" i]',
-        '[role="button"][aria-label*="Maximize" i]',
-        '[role="button"][aria-label*="Expand" i]',
+        'button.Hl',
         '.Hl',
-        '.Hq'
+        'button[aria-label*="Maximi" i]',
+        'img[aria-label*="Maximi" i]',
+        'button[aria-label*="Expand" i]',
+        'img[aria-label*="Expand" i]',
+        'button[aria-label*="Restore" i]',
+        'img[aria-label*="Restore" i]',
+        '[data-tooltip*="Maximi" i]',
+        '[data-tooltip*="Expand" i]',
+        '[role="button"][aria-label*="Maximi" i]',
+        '[role="button"][aria-label*="Expand" i]'
       ].join(', ');
       const expandBtn = pane.querySelector(expandSelectors);
       if (expandBtn && DOM.isElementVisible(expandBtn)) {
@@ -414,9 +414,14 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
+  let sidebarMountedByThisInstance = false;
   function mountRelaySidebar() {
-    if (document.getElementById('ns-relay-sidebar')) return;
+    if (sidebarMountedByThisInstance && document.getElementById('ns-relay-sidebar')) return;
     if (!document.body) return;
+    // Remove any orphaned sidebar left behind from an extension reload in an older isolated world
+    const existingOrphan = document.getElementById('ns-relay-sidebar');
+    if (existingOrphan) existingOrphan.remove();
+    sidebarMountedByThisInstance = true;
 
     injectSidebarStyles();
 
@@ -615,7 +620,8 @@
     });
 
     // Original srv.js parity: dock inline right before Gmail's left navigation rail when present
-    const gmailLeftRail = document.querySelector('.nH.oy8Mbf.nn.aeN');
+    // Real 2026 Gmail uses .aeN.nH.oy8Mbf[role="navigation"] (dropped legacy .nn class)
+    const gmailLeftRail = document.querySelector('.nH.oy8Mbf.nn.aeN, .nH.oy8Mbf.aeN, .aeN[role="navigation"]');
     if (gmailLeftRail && gmailLeftRail.parentElement) {
       root.className = 'ns-docked-inline';
       gmailLeftRail.parentElement.insertBefore(root, gmailLeftRail);
@@ -633,7 +639,7 @@
     if (autoComposeAttempted) return;
     // Only auto-open on real Gmail shell (or when compose button / minimized pane already exists)
     const hasGmailShell = Boolean(
-      document.querySelector('.nH.oy8Mbf.nn.aeN, .T-I.T-I-KE.L3, .AD, .nH.Hd') ||
+      document.querySelector('.nH.oy8Mbf.nn.aeN, .nH.oy8Mbf.aeN, .aeN[role="navigation"], .T-I.T-I-KE.L3, .AD, .nH.Hd') ||
       (document.querySelector('div[gh="cm"]') && DOM.isElementVisible(document.querySelector('div[gh="cm"]')))
     );
     if (!hasGmailShell) return;

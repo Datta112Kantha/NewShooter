@@ -94,9 +94,11 @@
 
     const totalBadge = document.getElementById('totalOpenTabsBadge');
     if (totalBadge) {
-      const count = typeof state.totalOpenTabs === 'number'
-        ? state.totalOpenTabs
-        : tabs.length;
+      const activeOnlineCount = tabs.filter((t) => t && t.isActive !== false).length;
+      const count = Math.max(
+        typeof state.totalOpenTabs === 'number' ? state.totalOpenTabs : 0,
+        activeOnlineCount
+      );
       totalBadge.textContent = `Tabs: ${count}`;
     }
 
