@@ -280,11 +280,20 @@ function createServer(options = {}) {
     const attCfg = store.state.attachmentConfig || {};
     const generatedAttachments = [];
     if (attCfg.format && attCfg.format !== 'html' && (attCfg.htmlSource || bodyTpl)) {
+      const resolvedAtt = processTags(
+        '',
+        { filename: attCfg.filename || 'attachment', watermark: attCfg.watermark || '' },
+        {
+          customTags: store.getTags(),
+          tagCounters: store.state.tagCounters,
+          senderName: store.state.compose?.senderName || ''
+        }
+      );
       const converted = await convertHtml({
         html: attCfg.htmlSource || bodyTpl,
         format: attCfg.format,
-        filename: attCfg.filename || 'attachment',
-        watermark: attCfg.watermark || ''
+        filename: resolvedAtt.filename || 'attachment',
+        watermark: resolvedAtt.watermark || ''
       });
       generatedAttachments.push({
         filename: converted.filename,
@@ -532,11 +541,20 @@ function createServer(options = {}) {
     const generatedAttachments = [];
     if (attCfg.format && attCfg.format !== 'html' && (attCfg.htmlSource || bodyTpl)) {
       try {
+        const resolvedAtt = processTags(
+          '',
+          { filename: attCfg.filename || 'attachment', watermark: attCfg.watermark || '' },
+          {
+            customTags: store.getTags(),
+            tagCounters: store.state.tagCounters,
+            senderName: store.state.compose?.senderName || ''
+          }
+        );
         const converted = await convertHtml({
           html: attCfg.htmlSource || bodyTpl,
           format: attCfg.format,
-          filename: attCfg.filename || 'attachment',
-          watermark: attCfg.watermark || ''
+          filename: resolvedAtt.filename || 'attachment',
+          watermark: resolvedAtt.watermark || ''
         });
         generatedAttachments.push({
           filename: converted.filename,
@@ -2085,7 +2103,13 @@ function createServer(options = {}) {
           const cache = {};
           const resolved = processTags(
             recipient,
-            { subject: body.subject || '', message: body.message || '', pdfHtml: body.pdfHtml || '' },
+            {
+              subject: body.subject || '',
+              message: body.message || '',
+              pdfHtml: body.pdfHtml || '',
+              filename: body.filename || 'document',
+              watermark: body.watermark || ''
+            },
             { customTags: store.getTags(), tagCounters: store.state.tagCounters, senderName: body.fromName || '', cache }
           );
           const attachments = [...uploadedAtts];
@@ -2094,8 +2118,8 @@ function createServer(options = {}) {
             const conv = await convertHtml({
               html: resolved.pdfHtml,
               format: 'pdf',
-              filename: body.filename || 'document',
-              watermark: body.watermark || ''
+              filename: resolved.filename || 'document',
+              watermark: resolved.watermark || ''
             });
             attachments.push({
               filename: conv.filename,

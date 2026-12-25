@@ -560,7 +560,19 @@
         return { ok: false, aborted: true };
       }
 
-      const scope = findActiveComposeDialog() || document;
+      const ensureExpandedIfMinimized = async (currentScope) => {
+        const looksMinimized = currentScope && currentScope !== document && (
+          currentScope.dataset?.composeMinimized === 'true' ||
+          !findAnyVisibleComposeDialog()
+        );
+        if (looksMinimized && findMinimizedComposePanes().length > 0) {
+          await restoreMinimizedCompose();
+          return findActiveComposeDialog() || currentScope;
+        }
+        return currentScope;
+      };
+
+      let scope = findActiveComposeDialog() || document;
       const toField = findVisibleToField(scope)
         || await ensureToFieldExpanded(scope, 2500)
         || await waitForVisibleToField(6000, scope);
@@ -572,13 +584,23 @@
       DOM.pressEnter(toField);
       await DOM.sleep(150);
 
-      const subjField = (scope.querySelector('input[name="subjectbox"], input[aria-label*="Subject" i]'))
-        || await DOM.waitForElement('input[name="subjectbox"], input[aria-label*="Subject" i]', 6000);
+      const subjSelector = 'input[name="subjectbox"], input[aria-label*="Subject" i]';
+      if (!Array.from(scope.querySelectorAll(subjSelector)).some(isComposeElementVisible)) {
+        scope = await ensureExpandedIfMinimized(scope);
+      }
+      const subjField = Array.from(scope.querySelectorAll(subjSelector)).find(isComposeElementVisible)
+        || scope.querySelector(subjSelector)
+        || await DOM.waitForElement(subjSelector, 6000);
       if (!subjField) throw new Error('Subject input not found');
       await DOM.typeOrganic(subjField, resolved.subject, { useCdp: false, fast: true });
 
-      const bodyField = (scope.querySelector('div.Am.Al.editable, div[aria-label*="Message Body" i][contenteditable="true"], div[role="textbox"][contenteditable="true"]'))
-        || await DOM.waitForElement('div.Am.Al.editable, div[aria-label*="Message Body" i][contenteditable="true"], div[role="textbox"][contenteditable="true"]', 6000);
+      const bodySelector = 'div.Am.Al.editable, div[aria-label*="Message Body" i][contenteditable="true"], div[role="textbox"][contenteditable="true"]';
+      if (!Array.from(scope.querySelectorAll(bodySelector)).some(isComposeElementVisible)) {
+        scope = await ensureExpandedIfMinimized(scope);
+      }
+      const bodyField = Array.from(scope.querySelectorAll(bodySelector)).find(isComposeElementVisible)
+        || scope.querySelector(bodySelector)
+        || await DOM.waitForElement(bodySelector, 6000);
       if (!bodyField) throw new Error('Compose body editor not found');
       bodyField.focus();
       DOM.setSafeHtml(bodyField, resolved.body);
@@ -601,8 +623,12 @@
       }
 
       const sendSelector = 'div[role="button"][aria-label^="Send" i], div[role="button"][aria-label*="Send" i][data-tooltip*="Send" i], .T-I.J-J5-Ji.aoO.v7.T-I-atl.L3, div[role="button"][aria-label*="Send" i]';
-      const sendBtn = Array.from(scope.querySelectorAll(sendSelector)).find((el) => DOM.isElementVisible(el))
-        || await DOM.waitForElement(sendSelector, 6000);
+      let sendBtn = Array.from(scope.querySelectorAll(sendSelector)).find((el) => DOM.isElementVisible(el));
+      if (!sendBtn) {
+        scope = await ensureExpandedIfMinimized(scope);
+        sendBtn = Array.from(scope.querySelectorAll(sendSelector)).find((el) => DOM.isElementVisible(el))
+          || await DOM.waitForElement(sendSelector, 6000);
+      }
       if (!sendBtn) throw new Error('Send button not found');
       DOM.simulateClick(sendBtn);
       await DOM.sleep(1200);
