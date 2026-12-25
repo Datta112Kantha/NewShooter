@@ -39,7 +39,28 @@ let wsReconnectAttempts = 0;
 let cachedClientId = '';
 let tabsSyncTimer = null;
 let lastMovedMailWindowId = null;
+let lastReorderAnchor = null;
+let lastLogoutAt = 0;
+let programmaticCreateInFlight = 0;
+const programmaticMoveUntil = new Map();
+const PROGRAMMATIC_MOVE_SUPPRESS_MS = 900;
 let verificationPool = new self.Verification();
+
+function markProgrammaticWindowMove(windowId, durationMs = PROGRAMMATIC_MOVE_SUPPRESS_MS) {
+  const numericId = Number(windowId);
+  if (!Number.isInteger(numericId) || numericId <= 0) return;
+  programmaticMoveUntil.set(numericId, Date.now() + durationMs);
+}
+
+function isProgrammaticWindowMove(windowId) {
+  const numericId = Number(windowId);
+  if (!Number.isInteger(numericId) || numericId <= 0) return false;
+  const until = programmaticMoveUntil.get(numericId) || 0;
+  if (until <= 0) return false;
+  if (Date.now() < until) return true;
+  programmaticMoveUntil.delete(numericId);
+  return false;
+}
 let activeProxyAuth = null;
 let initPromise = null;
 const authRetryCounts = new Map();
@@ -441,17 +462,25 @@ chrome.tabs.onCreated?.addListener(() => {
   scheduleTabsSync(450);
 });
 
+chrome.windows?.onRemoved?.addListener((windowId) => {
+  programmaticMoveUntil.delete(Number(windowId));
+  if (lastMovedMailWindowId === windowId) lastMovedMailWindowId = null;
+});
+
 chrome.windows?.onBoundsChanged?.addListener(async (win) => {
   if (!win || !win.id || (win.type && win.type !== 'normal') || win.state !== 'normal') return;
+  if (programmaticCreateInFlight > 0 || isProgrammaticWindowMove(win.id)) return;
   try {
     const fullWin = await chrome.windows.get(win.id, { populate: true }).catch(() => null);
     if (!fullWin || !fullWin.tabs) return;
+    if (programmaticCreateInFlight > 0 || isProgrammaticWindowMove(win.id)) return;
     const popupUrl = chrome.runtime.getURL('popup/popup.html');
     if (fullWin.tabs.some((t) => (t.url || '').includes(popupUrl) || (t.url || '').includes('popup/popup.html'))) {
       return;
     }
     if (fullWin.tabs.some((t) => MAIL_AND_LOGIN_URL_REGEX.test(t.url || t.pendingUrl || ''))) {
       lastMovedMailWindowId = win.id;
+      lastReorderAnchor = null;
     }
   } catch { }
 });
@@ -866,8 +895,10 @@ async function handleControllerMessage(msg) {
       try {
         const win = await chrome.windows.get(tab.windowId);
         if (win && win.state === 'minimized') {
+          markProgrammaticWindowMove(tab.windowId);
           await chrome.windows.update(tab.windowId, { state: 'normal', focused: true });
         } else if (win && !win.focused) {
+          markProgrammaticWindowMove(tab.windowId);
           await chrome.windows.update(tab.windowId, { focused: true });
         }
       } catch (_) { }
@@ -887,6 +918,34 @@ async function handleControllerMessage(msg) {
         errorMessage: delivery.error || 'Failed to deliver message to mail tab'
       });
     }
+    return;
+  }
+
+  if (type === 'ALLOCATE_TAB_DATA') {
+    const allTabs = await chrome.tabs.query({}).catch(() => []);
+    let target = null;
+    if (msg.tabId != null && msg.tabId !== '') {
+      const exact = allTabs.find((t) => t.id === Number(msg.tabId));
+      if (exact && WEBMAIL_PAGE_URL_REGEX.test(exact.url || '')) {
+        target = exact;
+      }
+    }
+    if (!target && msg.email) {
+      const emailLower = String(msg.email).trim().toLowerCase();
+      const ses = await getSession(['tabEmails']);
+      const tabEmails = ses.tabEmails || {};
+      const mailTabs = allTabs.filter((t) => WEBMAIL_PAGE_URL_REGEX.test(t.url || ''));
+      target = mailTabs.find((t) => String(tabEmails[t.id] || '').trim().toLowerCase() === emailLower)
+        || mailTabs.find((t) => (t.title || '').toLowerCase().includes(emailLower))
+        || null;
+    }
+    if (!target) return;
+    const recipients = Array.isArray(msg.recipients) ? msg.recipients : [];
+    const provider = msg.provider || detectProviderFromUrlOrEmail(target.url, msg.email);
+    await sendTabMessageWithReinject(target, provider, {
+      action: 'ALLOCATE_TAB_DATA',
+      recipients
+    });
     return;
   }
 
@@ -1190,20 +1249,26 @@ async function openTabsGrid({
     const targetUrl = startUrls[i] || getProviderLoginUrl(targetProvider);
 
     let win;
+    programmaticCreateInFlight += 1;
     try {
-      win = await chrome.windows.create({
-        url: targetUrl,
-        left,
-        top,
-        width: w,
-        height: h,
-        focused: true
-      });
-    } catch {
-      win = await chrome.windows.create({
-        url: targetUrl,
-        focused: true
-      });
+      try {
+        win = await chrome.windows.create({
+          url: targetUrl,
+          left,
+          top,
+          width: w,
+          height: h,
+          focused: true
+        });
+      } catch {
+        win = await chrome.windows.create({
+          url: targetUrl,
+          focused: true
+        });
+      }
+      if (win?.id) markProgrammaticWindowMove(win.id);
+    } finally {
+      programmaticCreateInFlight = Math.max(0, programmaticCreateInFlight - 1);
     }
     const tabId = win.tabs?.[0]?.id;
     if (acc && tabId) {
@@ -1220,6 +1285,7 @@ async function openTabsGrid({
 
   // Clear explicit moved anchor after opening a batch so subsequent batches cascade from the new tail
   lastMovedMailWindowId = null;
+  lastReorderAnchor = null;
 
   await ensureKeepAliveAlarm();
 
@@ -1571,6 +1637,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case 'INBOX_READY': {
+        if ((lastLogoutAt > 0 && (Date.now() - lastLogoutAt) < 1200) || (sender.tab?.url && LOGIN_PAGE_URL_REGEX.test(sender.tab.url))) {
+          return sendResponse({ ok: true, ignored: true });
+        }
         const [ses, local] = await Promise.all([
           getSession(['tabEmails', 'verificationStatuses', 'tabLiveInfo']),
           chrome.storage.local.get(['rpa_account', 'rpa_email'])
@@ -1645,26 +1714,45 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case 'DISPATCH_STATUS':
       case 'TASK_STATUS_UPDATE': {
+        const effectiveTabId = tabId || (Number.isInteger(Number(msg.tabId)) && Number(msg.tabId) > 0 ? Number(msg.tabId) : undefined);
         const [ses, local] = await Promise.all([
-          getSession(['tabEmails', 'tabLiveInfo']),
+          getSession(['tabEmails', 'tabLiveInfo', 'verificationStatuses']),
           chrome.storage.local.get(['rpa_account', 'rpa_email'])
         ]);
-        const resolvedEmail = msg.email || (tabId ? ses.tabEmails?.[tabId] : '') || local.rpa_email || '';
-        if (tabId) {
+        const resolvedEmail = msg.email || (effectiveTabId ? ses.tabEmails?.[effectiveTabId] : '') || local.rpa_email || '';
+        const emailKey = resolvedEmail ? String(resolvedEmail).trim().toLowerCase() : '';
+        const statusUpper = String(msg.status || '').toUpperCase();
+        const isCompleted = statusUpper === 'SENT' || statusUpper === 'COMPLETED';
+        const isFatalAccountError = /wrong\s*password|disabled|suspended|deleted|banned|limit for sending/i.test(
+          String(msg.errorMessage || msg.step || '')
+        );
+
+        if (effectiveTabId) {
           const liveInfo = ses.tabLiveInfo || {};
-          liveInfo[tabId] = {
-            ...(liveInfo[tabId] || {}),
-            status: msg.status || msg.step || 'Active',
+          const nextTabStatus = isCompleted
+            ? (statusUpper === 'COMPLETED' ? 'Completed' : 'Ready')
+            : (statusUpper === 'FAILED' ? (msg.step || 'Error') : (msg.status || msg.step || 'Active'));
+          liveInfo[effectiveTabId] = {
+            ...(liveInfo[effectiveTabId] || {}),
+            status: nextTabStatus,
             lastUpdated: Date.now()
           };
           await setSession({ tabLiveInfo: liveInfo });
         }
-        if (resolvedEmail && (msg.status === 'FAILED' || msg.status === 'BLOCKED')) {
+
+        if (emailKey && isCompleted) {
+          const vs = ses.verificationStatuses || {};
+          if (vs[emailKey] && vs[emailKey].severity !== 'fatal') {
+            delete vs[emailKey];
+            await setSession({ verificationStatuses: vs });
+            broadcastPopupEvent({ action: 'VERIFICATION_STATUS_UPDATE', statuses: vs });
+          }
+        } else if (emailKey && (statusUpper === 'BLOCKED' || (statusUpper === 'FAILED' && isFatalAccountError))) {
           await recordVerificationStatus({
             email: resolvedEmail,
-            tabId,
+            tabId: effectiveTabId,
             statusText: msg.step || msg.errorMessage || msg.status,
-            severity: /wrong\s*password|disabled|suspended|deleted|banned/i.test(String(msg.errorMessage || msg.step || '')) ? 'fatal' : 'action',
+            severity: isFatalAccountError ? 'fatal' : 'action',
             code: msg.step
           });
         }
@@ -1673,7 +1761,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           taskId: msg.taskId,
           accountId: msg.accountId || local.rpa_account || resolvedEmail,
           email: resolvedEmail,
-          tabId,
+          tabId: effectiveTabId,
           step: msg.step,
           status: msg.status,
           errorMessage: msg.errorMessage
@@ -1854,7 +1942,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case 'FOCUS_TAB': {
-        if (msg.windowId) await chrome.windows.update(Number(msg.windowId), { focused: true }).catch(() => { });
+        if (msg.windowId) {
+          markProgrammaticWindowMove(msg.windowId);
+          await chrome.windows.update(Number(msg.windowId), { focused: true }).catch(() => { });
+        }
         if (msg.tabId) await chrome.tabs.update(Number(msg.tabId), { active: true }).catch(() => { });
         return sendResponse({ ok: true });
       }
@@ -1876,6 +1967,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (tab?.windowId) winId = tab.windowId;
         }
         if (winId) {
+          markProgrammaticWindowMove(winId);
           await chrome.windows.update(winId, { state: 'maximized', focused: true }).catch(() => { });
         }
         return sendResponse({ ok: true, windowId: winId });
@@ -1907,9 +1999,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         const mailItems = [];
         const winMetaById = new Map();
+        let popupWindowId = null;
         for (const win of allWindows) {
           if (!win.tabs || win.tabs.length === 0) continue;
           if (win.tabs.some((t) => t.url && (t.url.startsWith(popupUrl) || t.url.includes('popup/popup.html')))) {
+            if (win.focused || popupWindowId === null) popupWindowId = win.id;
             continue;
           }
           for (const t of win.tabs) {
@@ -1938,7 +2032,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           } else if (!a.email && b.email) {
             return 1;
           }
-          return (a.url || '').localeCompare(b.url || '');
+          const urlCmp = (a.url || '').localeCompare(b.url || '');
+          if (urlCmp !== 0) return urlCmp;
+          if (a.windowId !== b.windowId) return Number(a.windowId) - Number(b.windowId);
+          return Number(a.tab.id) - Number(b.tab.id);
         });
 
         const availW = Math.max(640, Number(msg.screenWidth || 1440));
@@ -1946,15 +2043,42 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const count = mailItems.length;
         const uniqueWinCount = Math.max(1, new Set(mailItems.map((m) => m.windowId)).size);
 
-        // Preserve user's anchor window position if a normal (non-maximized) mail window exists
+        // Choose reorder anchor deterministically: honor a real user-dragged normal mail window,
+        // else reuse the prior reorder anchor if a normal mail window still sits there (prevents
+        // drift when tight screens wrap horizontally left of slot 0), otherwise anchor to the
+        // top-left-most normal mail window (lowest top, left, id).
         let reorderAnchor = null;
         if (uniqueWinCount > 1) {
-          const preferredWinId = (lastMovedMailWindowId && winMetaById.has(lastMovedMailWindowId))
-            ? lastMovedMailWindowId
-            : Math.min(...Array.from(winMetaById.keys()));
-          const preferredMeta = winMetaById.get(preferredWinId);
-          if (preferredMeta && preferredMeta.state === 'normal' && Number.isFinite(preferredMeta.left) && Number.isFinite(preferredMeta.top)) {
-            reorderAnchor = { left: preferredMeta.left, top: preferredMeta.top };
+          let chosenMeta = null;
+          if (lastMovedMailWindowId && winMetaById.has(lastMovedMailWindowId)) {
+            const movedMeta = winMetaById.get(lastMovedMailWindowId);
+            if (movedMeta && movedMeta.state === 'normal' && Number.isFinite(movedMeta.left) && Number.isFinite(movedMeta.top)) {
+              chosenMeta = movedMeta;
+            }
+          }
+          if (!chosenMeta && lastReorderAnchor && Number.isFinite(lastReorderAnchor.left) && Number.isFinite(lastReorderAnchor.top)) {
+            const stillAnchored = Array.from(winMetaById.values()).some(
+              (m) => m && m.state === 'normal' && m.left === lastReorderAnchor.left && m.top === lastReorderAnchor.top
+            );
+            if (stillAnchored) {
+              chosenMeta = lastReorderAnchor;
+            }
+          }
+          if (!chosenMeta) {
+            const normalEntries = Array.from(winMetaById.entries()).filter(
+              ([, meta]) => meta && meta.state === 'normal' && Number.isFinite(meta.left) && Number.isFinite(meta.top)
+            );
+            if (normalEntries.length > 0) {
+              normalEntries.sort(([idA, a], [idB, b]) => {
+                if (a.top !== b.top) return a.top - b.top;
+                if (a.left !== b.left) return a.left - b.left;
+                return Number(idA) - Number(idB);
+              });
+              chosenMeta = normalEntries[0][1];
+            }
+          }
+          if (chosenMeta) {
+            reorderAnchor = { left: chosenMeta.left, top: chosenMeta.top };
           }
         }
 
@@ -1997,14 +2121,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
 
             if (item.winState && item.winState !== 'normal') {
+              markProgrammaticWindowMove(item.windowId);
               await chrome.windows.update(item.windowId, { state: 'normal' }).catch(() => { });
             }
+            markProgrammaticWindowMove(item.windowId);
             await chrome.windows.update(item.windowId, {
               left,
               top,
               width: w,
               height: h,
-              focused: true
+              focused: false
             }).catch(() => { });
             positionedWindows.add(item.windowId);
             winSlot += 1;
@@ -2013,6 +2139,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const targetIdx = windowTabIndex.get(item.windowId) || 0;
           windowTabIndex.set(item.windowId, targetIdx + 1);
           await chrome.tabs.move(item.tab.id, { index: targetIdx }).catch(() => { });
+        }
+
+        // Never leave lastMovedMailWindowId pointing at the programmatic tail window;
+        // persist reorderAnchor so repeat clicks remain idempotent even on tight-screen wraps.
+        lastMovedMailWindowId = null;
+        lastReorderAnchor = (msg.layout !== 'tile' && reorderAnchor)
+          ? { left: reorderAnchor.left, top: reorderAnchor.top }
+          : null;
+
+        if (popupWindowId !== null) {
+          markProgrammaticWindowMove(popupWindowId);
+          await chrome.windows.update(popupWindowId, { focused: true }).catch(() => { });
         }
 
         const refreshedTabs = await queryMailAndLoginTabs();
@@ -2038,10 +2176,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             await chrome.tabs.remove(t.id).catch(() => { });
           }
         }
+        lastMovedMailWindowId = null;
+        lastReorderAnchor = null;
         return sendResponse({ ok: true });
       }
 
       case 'LOGOUT_ALL_ACCOUNTS': {
+        lastLogoutAt = Date.now();
         const domains = [
           'google.com', 'gmail.com', 'accounts.google.com', 'mail.google.com', 'myaccount.google.com', 'accounts.youtube.com',
           'live.com', 'login.live.com', 'microsoftonline.com', 'outlook.com', 'outlook.live.com', 'outlook.office.com', 'outlook.office365.com',
@@ -2143,6 +2284,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         for (const timer of pendingQueueTimers) clearTimeout(timer);
         pendingQueueTimers.clear();
+        lastLogoutAt = Date.now();
         await chrome.alarms.clear('relay_login_queue').catch(() => { });
         await setSession({ pendingLogins: {}, tabEmails: {}, verificationStatuses: {}, tabLiveInfo: {}, loginQueue: null });
         broadcastPopupEvent({ action: 'VERIFICATION_STATUS_UPDATE', statuses: {} });

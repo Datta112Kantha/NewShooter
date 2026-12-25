@@ -187,7 +187,7 @@
           hintEl.textContent = `${accounts.length}/${currentTabCount} tabs match`;
           hintEl.className = 'match-hint is-match';
         } else {
-          hintEl.textContent = `${accounts.length} IDs vs ${currentTabCount} tabs`;
+          hintEl.textContent = `${accounts.length} ID${accounts.length === 1 ? '' : 's'} vs ${currentTabCount} tab${currentTabCount === 1 ? '' : 's'}`;
           hintEl.className = 'match-hint is-mismatch';
         }
       } else {
@@ -453,16 +453,26 @@
     document.getElementById('openTabsBtn').addEventListener('click', async () => {
       const count = Number(document.getElementById('tabNumber').value || 1);
       const provider = document.getElementById('providerSelect').value;
-      await sendMsg({
+      setStatusMsg('');
+      const res = await sendMsg({
         action: 'OPEN_TABS_GRID',
         count,
         provider,
         ...getLayoutMetrics()
       });
-      refreshOpenTabs();
+      await refreshOpenTabs();
+      if (res?.ok) {
+        const openedCount = Array.isArray(res.opened) ? res.opened.length : count;
+        setStatusMsg(`Opened ${openedCount} tab${openedCount === 1 ? '' : 's'}.`, 'ok');
+      } else {
+        setStatusMsg(res?.error || 'Failed to open tabs.', 'warn');
+      }
     });
 
-    document.getElementById('openExistingBtn').addEventListener('click', refreshOpenTabs);
+    document.getElementById('openExistingBtn').addEventListener('click', async () => {
+      setStatusMsg('');
+      await refreshOpenTabs();
+    });
     document.getElementById('reorderTabsBtn').addEventListener('click', async () => {
       const res = await sendMsg({
         action: 'REORDER_TABS',
@@ -479,11 +489,22 @@
     const refreshAllBtn = document.getElementById('refreshAllBtn') || document.getElementById('refreshAllTabsBtn');
     if (refreshAllBtn) {
       refreshAllBtn.addEventListener('click', async () => {
+        setStatusMsg('');
         await sendMsg({ action: 'PING_TABS' }).catch(() => null);
         await refreshOpenTabs();
+        setStatusMsg(`Synced ${currentTabCount} tab${currentTabCount === 1 ? '' : 's'}.`, 'ok');
       });
     }
-    document.getElementById('reloadTabsBtn')?.addEventListener('click', () => sendMsg({ action: 'RELOAD_ALL_TABS' }));
+    document.getElementById('reloadTabsBtn')?.addEventListener('click', async () => {
+      setStatusMsg('');
+      const res = await sendMsg({ action: 'RELOAD_ALL_TABS' });
+      if (res?.ok) {
+        const reloaded = Number(res.reloaded || 0);
+        setStatusMsg(reloaded > 0 ? `Reloaded ${reloaded} tab${reloaded === 1 ? '' : 's'}.` : 'No open mail tabs to reload.', reloaded > 0 ? 'ok' : '');
+      } else {
+        setStatusMsg(res?.error || 'Failed to reload tabs.', 'warn');
+      }
+    });
     document.getElementById('logoutAllBtn').addEventListener('click', async () => {
       const res = await sendMsg({ action: 'LOGOUT_ALL_ACCOUNTS' });
       await refreshOpenTabs();
@@ -497,8 +518,14 @@
       }
     });
     document.getElementById('closeAllBtn').addEventListener('click', async () => {
-      await sendMsg({ action: 'CLOSE_ALL_MAIL_TABS' });
-      refreshOpenTabs();
+      setStatusMsg('');
+      const res = await sendMsg({ action: 'CLOSE_ALL_MAIL_TABS' });
+      await refreshOpenTabs();
+      if (res?.ok) {
+        setStatusMsg('Closed all mail tabs.', '');
+      } else {
+        setStatusMsg(res?.error || 'Failed to close tabs.', 'warn');
+      }
     });
 
     // Live credential box with caret-preserving highlighting & Excel table paste
