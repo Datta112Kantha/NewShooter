@@ -1637,7 +1637,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case 'INBOX_READY': {
-        if ((lastLogoutAt > 0 && (Date.now() - lastLogoutAt) < 1200) || (sender.tab?.url && LOGIN_PAGE_URL_REGEX.test(sender.tab.url))) {
+        if (lastLogoutAt > 0 && (Date.now() - lastLogoutAt) < 1200) {
           return sendResponse({ ok: true, ignored: true });
         }
         const [ses, local] = await Promise.all([
