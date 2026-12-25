@@ -180,6 +180,28 @@ function createServer(options = {}) {
   const wsHub = new WsHub(store, { browserManager });
   const shootTimers = new Set();
   const pendingShoots = new Set();
+  let pendingGmassTasks = [];
+  let pendingGmassMeta = null;
+
+  function scheduleGmassTask(item, delayMs) {
+    const timer = setTimeout(() => {
+      shootTimers.delete(timer);
+      if (store.state.gmass.paused || store.state.gmass.activeCampaignId !== item.gmassId) return;
+      pendingGmassTasks = pendingGmassTasks.filter((p) => p.entry.id !== item.entry.id);
+      const ok = wsHub.sendToTab(item.tab, item.taskMsg);
+      item.entry.status = ok ? 'dispatched' : 'queued';
+      if (pendingGmassTasks.length === 0 && store.state.gmass.activeCampaignId === item.gmassId) {
+        store.state.gmass.active = false;
+        store.state.gmass.statusText = 'Completed';
+        pendingGmassMeta = null;
+      }
+      store.save();
+      wsHub.broadcastDashboards({ type: 'GMASS_PROGRESS', entry: item.entry, gmass: store.state.gmass });
+    }, Math.max(0, delayMs));
+    timer.__isGmass = true;
+    timer.unref();
+    shootTimers.add(timer);
+  }
 
   function issueLoginCsrf() {
     return store.issueLoginCsrf();
@@ -210,9 +232,10 @@ function createServer(options = {}) {
       accounts,
       predefinedTags: PREDEFINED_TAG_CATALOG,
       customTags: store.getTags(),
-      dataCount: store.state.dataList.length,
+      dataCount: store.getRemainingDataCount(),
+      dataTotal: store.state.dataList.length,
       dataCursor: store.state.dataCursor,
-      dataPreview: store.state.dataList.slice(0, 500),
+      dataPreview: store.getRemainingData().slice(0, 500),
       recordsPerTab: store.state.recordsPerTab,
       testRecipients: store.state.testRecipients,
       compose: store.state.compose,
@@ -315,8 +338,25 @@ function createServer(options = {}) {
     } else {
       // Allocate from dataList if tabs have no assigned dataAllocated yet
       let anyMissing = tabs.some((t) => !t.dataAllocated);
-      if (anyMissing && store.state.dataList.length > 0) {
-        store.allocateDataForTabs(store.state.recordsPerTab);
+      if (anyMissing && store.getRemainingDataCount() > 0) {
+        const alloc = store.allocateDataForTabs(store.state.recordsPerTab);
+        for (const { tab, recipients } of alloc.allocations) {
+          wsHub.sendToTab(tab, {
+            type: 'ALLOCATE_TAB_DATA',
+            tabKey: tab.key,
+            tabId: tab.tabId,
+            clientId: tab.clientId,
+            email: tab.email,
+            recipients
+          });
+        }
+        wsHub.broadcastDashboards({
+          type: 'DATA_UPDATED',
+          total: alloc.remaining,
+          remaining: alloc.remaining,
+          allTotal: store.state.dataList.length,
+          data: store.getRemainingData().slice(0, 500)
+        });
       }
 
       const freshTabs = store.listOnlineTabs().filter((t) => t.isActive && (!t.isBlocked || store.state.shootSettings.forceStart));
@@ -400,21 +440,32 @@ function createServer(options = {}) {
         };
 
         const delivered = wsHub.sendToTab(task.tab, payload);
-        if (delivered) {
-          store.upsertOnlineTab({
-            ...task.tab,
-            tabKey: task.tab.key,
-            status: `Sending ${Math.min(countSoFar + 1, perTabOffset.get(tabTrackKey))}/${perTabOffset.get(tabTrackKey)}`
-          });
-        } else {
-          // Offline tab in local UI demo mode: mark simulated send complete cleanly if no WS client bound
-          store.upsertOnlineTab({
-            ...task.tab,
-            tabKey: task.tab.key,
-            status: 'Queued (No Ext)',
-            sent: task.tab.sent,
-            isBlocked: task.tab.isBlocked
-          });
+        const freshTab = store.state.onlineTabs[task.tab.key];
+        if (freshTab) {
+          if (delivered) {
+            store.upsertOnlineTab({
+              ...freshTab,
+              tabKey: task.tab.key,
+              status: `Sending ${Math.min(countSoFar + 1, perTabOffset.get(tabTrackKey))}/${perTabOffset.get(tabTrackKey)}`
+            });
+          } else if (freshTab.isActive === false) {
+            // Disconnected mid-shoot: preserve Offline / isActive: false
+            store.upsertOnlineTab({
+              ...freshTab,
+              tabKey: task.tab.key,
+              isActive: false,
+              status: freshTab.status || 'Offline'
+            });
+          } else {
+            // Offline tab in local UI demo mode: mark queued without reviving disconnected tabs
+            store.upsertOnlineTab({
+              ...freshTab,
+              tabKey: task.tab.key,
+              status: 'Queued (No Ext)',
+              sent: freshTab.sent,
+              isBlocked: freshTab.isBlocked
+            });
+          }
         }
         wsHub.broadcastDashboards({
           type: 'DISPATCH_EVENT',
@@ -568,18 +619,28 @@ function createServer(options = {}) {
         };
 
         const delivered = wsHub.sendToTab(tab, payload);
-        if (delivered) {
-          store.upsertOnlineTab({
-            ...tab,
-            tabKey: tab.key,
-            status: `Sending ${idx + 1}/${recipients.length}`
-          });
-        } else {
-          store.upsertOnlineTab({
-            ...tab,
-            tabKey: tab.key,
-            status: 'Queued (No Ext)'
-          });
+        const freshTab = store.state.onlineTabs[tab.key];
+        if (freshTab) {
+          if (delivered) {
+            store.upsertOnlineTab({
+              ...freshTab,
+              tabKey: tab.key,
+              status: `Sending ${idx + 1}/${recipients.length}`
+            });
+          } else if (freshTab.isActive === false) {
+            store.upsertOnlineTab({
+              ...freshTab,
+              tabKey: tab.key,
+              isActive: false,
+              status: freshTab.status || 'Offline'
+            });
+          } else {
+            store.upsertOnlineTab({
+              ...freshTab,
+              tabKey: tab.key,
+              status: 'Queued (No Ext)'
+            });
+          }
         }
         wsHub.broadcastDashboards({
           type: 'DISPATCH_EVENT',
@@ -1079,28 +1140,56 @@ function createServer(options = {}) {
             return sendJson(res, 200, { ok: true, settings: s });
           }
 
-          case 'getData':
+          case 'getData': {
+            const remaining = store.getRemainingDataCount();
             return sendJson(res, 200, {
               ok: true,
-              total: store.state.dataList.length,
+              total: remaining,
+              remaining,
+              allTotal: store.state.dataList.length,
               cursor: store.state.dataCursor,
               recordsPerTab: store.state.recordsPerTab,
-              data: store.state.dataList
+              data: store.getRemainingData()
             });
+          }
 
           case 'addData': {
             const resAdd = store.addData(body.data || body.emails || '');
-            wsHub.broadcastDashboards({ type: 'DATA_UPDATED', total: resAdd.total });
-            return sendJson(res, 200, { ok: true, ...resAdd, data: store.state.dataList });
+            const remainingData = store.getRemainingData();
+            wsHub.broadcastDashboards({
+              type: 'DATA_UPDATED',
+              total: resAdd.total,
+              remaining: resAdd.total,
+              allTotal: resAdd.allTotal,
+              data: remainingData.slice(0, 500)
+            });
+            return sendJson(res, 200, { ok: true, ...resAdd, data: remainingData });
           }
 
           case 'deleteData':
             store.clearData();
-            wsHub.broadcastDashboards({ type: 'DATA_UPDATED', total: 0 });
-            return sendJson(res, 200, { ok: true, total: 0 });
+            wsHub.broadcastDashboards({ type: 'DATA_UPDATED', total: 0, remaining: 0, allTotal: 0, data: [] });
+            return sendJson(res, 200, { ok: true, total: 0, remaining: 0, allTotal: 0 });
 
           case 'allocateData': {
             const alloc = store.allocateDataForTabs(body.recordsPerTab);
+            for (const { tab, recipients } of alloc.allocations) {
+              wsHub.sendToTab(tab, {
+                type: 'ALLOCATE_TAB_DATA',
+                tabKey: tab.key,
+                tabId: tab.tabId,
+                clientId: tab.clientId,
+                email: tab.email,
+                recipients
+              });
+            }
+            wsHub.broadcastDashboards({
+              type: 'DATA_UPDATED',
+              total: alloc.remaining,
+              remaining: alloc.remaining,
+              allTotal: store.state.dataList.length,
+              data: store.getRemainingData().slice(0, 500)
+            });
             wsHub.broadcastDashboards({ type: 'TABS_UPDATED', onlineTabs: store.listOnlineTabs() });
             return sendJson(res, 200, { ok: true, ...alloc, onlineTabs: store.listOnlineTabs() });
           }
@@ -1896,12 +1985,26 @@ function createServer(options = {}) {
       if (pathname === '/api/gmass/resume' && req.method === 'POST') {
         const sess = requireAuthApi(req, res);
         if (!sess) return;
+        for (const timer of shootTimers) {
+          if (timer.__isGmass) {
+            clearTimeout(timer);
+            shootTimers.delete(timer);
+          }
+        }
         store.state.gmass.paused = false;
         store.state.gmass.active = true;
         store.state.gmass.statusText = 'Resumed';
+        const activeId = store.state.gmass.activeCampaignId;
+        const toResume = pendingGmassTasks.filter((p) => !activeId || p.gmassId === activeId);
+        if (toResume.length > 0) {
+          const baseStagger = Math.max(0, Number(pendingGmassMeta?.staggerMs || toResume[0].staggerMs || 0));
+          toResume.forEach((item, idx) => {
+            scheduleGmassTask(item, idx * baseStagger);
+          });
+        }
         store.save();
-        wsHub.broadcastDashboards({ type: 'GMASS_RESUMED', gmass: store.state.gmass });
-        return sendJson(res, 200, { ok: true, resumed: true, gmass: store.state.gmass });
+        wsHub.broadcastDashboards({ type: 'GMASS_RESUMED', gmass: store.state.gmass, remaining: toResume.length });
+        return sendJson(res, 200, { ok: true, resumed: true, remaining: toResume.length, gmass: store.state.gmass });
       }
 
       if (pathname === '/api/gmass/stop' && req.method === 'POST') {
@@ -1913,6 +2016,8 @@ function createServer(options = {}) {
             shootTimers.delete(timer);
           }
         }
+        pendingGmassTasks = [];
+        pendingGmassMeta = null;
         store.state.gmass.paused = false;
         store.state.gmass.active = false;
         store.state.gmass.activeCampaignId = null;
@@ -1945,6 +2050,14 @@ function createServer(options = {}) {
         }
 
         const gmassId = `gmass_${crypto.randomBytes(5).toString('hex')}`;
+        for (const timer of shootTimers) {
+          if (timer.__isGmass) {
+            clearTimeout(timer);
+            shootTimers.delete(timer);
+          }
+        }
+        pendingGmassTasks = [];
+        pendingGmassMeta = null;
         store.state.gmass.active = true;
         store.state.gmass.paused = false;
         store.state.gmass.activeCampaignId = gmassId;
@@ -1964,6 +2077,7 @@ function createServer(options = {}) {
         }
 
         const staggerMs = Math.max(0, Number(body.staggerMs || 0));
+        pendingGmassMeta = { gmassId, staggerMs };
         const results = [];
         for (let i = 0; i < emails.length; i++) {
           const recipient = emails[i];
@@ -2020,17 +2134,9 @@ function createServer(options = {}) {
             };
             results.push(entry);
             store.state.gmass.sentLog.unshift(entry);
-            const timer = setTimeout(() => {
-              shootTimers.delete(timer);
-              if (store.state.gmass.paused || store.state.gmass.activeCampaignId !== gmassId) return;
-              const ok = wsHub.sendToTab(tab, taskMsg);
-              entry.status = ok ? 'dispatched' : 'queued';
-              store.save();
-              wsHub.broadcastDashboards({ type: 'GMASS_PROGRESS', entry, gmass: store.state.gmass });
-            }, i * staggerMs);
-            timer.__isGmass = true;
-            timer.unref();
-            shootTimers.add(timer);
+            const item = { gmassId, tab, taskMsg, entry, index: i, staggerMs };
+            pendingGmassTasks.push(item);
+            scheduleGmassTask(item, i * staggerMs);
           } else {
             const delivered = wsHub.sendToTab(tab, taskMsg);
             const entry = {

@@ -775,7 +775,14 @@
         }
         if (typeof msg.total === 'number' && msg.type === 'DATA_UPDATED') {
           state.dataCount = msg.total;
-          document.getElementById('dockDataCount').textContent = String(msg.total);
+          const dockCountEl = document.getElementById('dockDataCount');
+          if (dockCountEl) dockCountEl.textContent = String(msg.total);
+          const modalCountEl = document.getElementById('modalDataCount');
+          if (modalCountEl) modalCountEl.textContent = String(msg.total);
+          const loadedDataEl = document.getElementById('loadedData');
+          if (loadedDataEl && Array.isArray(msg.data)) {
+            loadedDataEl.value = msg.data.join('\n');
+          }
           updateDockEstimate();
         }
         if (msg.shootQuota) {
@@ -992,6 +999,27 @@
       const perTab = Number(document.getElementById('recordsPerTabInput').value || 5);
       const r = await C.relayAction('allocateData', { recordsPerTab: perTab });
       state.onlineTabs = r.onlineTabs || [];
+      if (typeof r.remaining === 'number') {
+        state.dataCount = r.remaining;
+        const dockCountEl = document.getElementById('dockDataCount');
+        if (dockCountEl) dockCountEl.textContent = String(r.remaining);
+        const modalCountEl = document.getElementById('modalDataCount');
+        if (modalCountEl) modalCountEl.textContent = String(r.remaining);
+        const loadedDataEl = document.getElementById('loadedData');
+        if (loadedDataEl) {
+          if (r.remaining === 0) {
+            loadedDataEl.value = '';
+          } else if (Array.isArray(r.allocations) && r.allocations.length > 0 && loadedDataEl.value) {
+            const allocatedSet = new Set(
+              r.allocations.flatMap((a) => Array.isArray(a.recipients) ? a.recipients.map((e) => String(e).toLowerCase()) : [])
+            );
+            loadedDataEl.value = loadedDataEl.value
+              .split(/\r?\n/)
+              .filter((line) => line.trim() && !allocatedSet.has(line.trim().toLowerCase()))
+              .join('\n');
+          }
+        }
+      }
       renderTabsTable();
       updateDockEstimate();
       C.showToast('Data Allocated', `Assigned to ${r.allocations?.length || 0} active tab(s). Remaining: ${r.remaining}`, 'success');

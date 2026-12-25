@@ -495,7 +495,7 @@ class RelayStore {
       isBlocked: Boolean(tabData.isBlocked ?? prev.isBlocked ?? false),
       isActive: tabData.isActive !== undefined ? Boolean(tabData.isActive) : true,
       pinned: Boolean(tabData.pinned ?? prev.pinned ?? false),
-      ip: tabData.ip || prev.ip || (linkedAcc ? linkedAcc.outboundIp : '') || '127.0.0.1',
+      ip: tabData.ip || prev.ip || (linkedAcc ? linkedAcc.outboundIp : '') || '',
       proxy: tabData.proxy !== undefined ? tabData.proxy : (prev.proxy || (linkedAcc ? linkedAcc.proxy : '')),
       ipStatus: tabData.ipStatus || prev.ipStatus || (linkedAcc ? linkedAcc.ipStatus : 'direct'),
       blacklistHits: Number(tabData.blacklistHits ?? prev.blacklistHits ?? 0),
@@ -563,6 +563,15 @@ class RelayStore {
   }
 
   // ── Recipient Data & Test Data Pools ──────────────────────────────────────
+  getRemainingDataCount() {
+    return Math.max(0, this.state.dataList.length - (Number(this.state.dataCursor) || 0));
+  }
+
+  getRemainingData() {
+    const cursor = Math.max(0, Number(this.state.dataCursor) || 0);
+    return this.state.dataList.slice(cursor);
+  }
+
   addData(rawEmails) {
     const incoming = String(rawEmails || '')
       .split(/[\r\n,;]+/)
@@ -579,7 +588,8 @@ class RelayStore {
       }
     }
     this.save();
-    return { added, total: this.state.dataList.length };
+    const remaining = this.getRemainingDataCount();
+    return { added, total: remaining, remaining, allTotal: this.state.dataList.length, cursor: this.state.dataCursor };
   }
 
   clearData() {

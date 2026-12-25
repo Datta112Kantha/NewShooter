@@ -490,7 +490,7 @@ class WsHub {
         status: finalStatus,
         url: t.url || inherited.url || '',
         dataAllocated: inherited.dataAllocated,
-        ip: t.ip || inherited.ip || '127.0.0.1',
+        ip: t.ip || inherited.ip || '',
         proxy: t.proxy || inherited.proxy,
         pinned: inherited.pinned,
         inbox: t.inboxCount ?? t.inbox,
@@ -622,7 +622,7 @@ class WsHub {
           tabName: msg.tabName || msg.profileName || existingForAccount?.tabName || `${finalProvider} #${msg.tabId || 1}`,
           status: msg.status || existingForAccount?.status || 'Idle',
           isActive: true,
-          ip: msg.outboundIp || account?.outboundIp || existingForAccount?.ip || '127.0.0.1',
+          ip: msg.outboundIp || account?.outboundIp || existingForAccount?.ip || '',
           proxy: msg.proxy || account?.proxy || existingForAccount?.proxy || ''
         });
         this._bindClientToTab(client, { tabKey: savedTab.key, accountId: resolvedAccId, email: savedTab.email });
