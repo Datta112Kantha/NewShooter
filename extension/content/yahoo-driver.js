@@ -27,6 +27,32 @@
   const DOM = window.NewShooterDOM;
   const TAGS = window.NewShooterTags;
   let abortFlag = false;
+  let pendingAllocatedRecipients = null;
+
+  function applyAllocatedRecipients(recipients) {
+    const list = Array.isArray(recipients)
+      ? recipients.map((r) => String(r ?? '').trim()).filter(Boolean)
+      : [];
+    const recArea = document.getElementById('ns-sidebar-recipients');
+    const statusLine = document.getElementById('ns-sidebar-status');
+    if (!recArea) {
+      pendingAllocatedRecipients = list;
+      if (document.body) {
+        mountRelaySidebar();
+      }
+      return list;
+    }
+    recArea.value = list.join('\n');
+    recArea.dispatchEvent(new Event('input', { bubbles: true }));
+    recArea.dispatchEvent(new Event('change', { bubbles: true }));
+    if (statusLine) {
+      statusLine.style.color = '#4ade80';
+      statusLine.title = '';
+      statusLine.textContent = `Allocated ${list.length} rec`;
+    }
+    pendingAllocatedRecipients = null;
+    return list;
+  }
 
   function extractEmailFromDom() {
     const titleMatch = (document.title || '').match(/[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}/);
@@ -395,6 +421,11 @@
 
     document.body.appendChild(root);
     window.__newShooterYahooSidebar = { setCollapsed, root };
+    if (pendingAllocatedRecipients !== null) {
+      const queued = pendingAllocatedRecipients;
+      pendingAllocatedRecipients = null;
+      applyAllocatedRecipients(queued);
+    }
   }
 
   let inboxAnnounced = false;
@@ -446,6 +477,11 @@
       const f = scrapeFolderCounts();
       chrome.runtime.sendMessage({ action: 'FOLDER_COUNTS_RESULT', email: extractEmailFromDom(), ...f });
       sendResponse({ ok: true, ...f });
+      return true;
+    }
+    if (msg.action === 'ALLOCATE_TAB_DATA') {
+      const list = applyAllocatedRecipients(msg.recipients || []);
+      sendResponse({ ok: true, count: list.length });
       return true;
     }
     return false;
