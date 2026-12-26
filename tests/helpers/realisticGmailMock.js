@@ -30,7 +30,11 @@ function buildRealisticGmailHtml(options = {}) {
     useHamburgerMenu = false,
     initialComposeOpen = false,
     zoom = 1,
-    recipientExpandDelayMs = 0
+    recipientExpandDelayMs = 0,
+    strictPeopleKit = false,
+    includeDecoyInputs = false,
+    toggleHeaderMinimizes = false,
+    expandDelayMs = 0
   } = options;
 
   const config = {
@@ -49,7 +53,11 @@ function buildRealisticGmailHtml(options = {}) {
     useHamburgerMenu,
     initialComposeOpen,
     zoom,
-    recipientExpandDelayMs
+    recipientExpandDelayMs,
+    strictPeopleKit,
+    includeDecoyInputs,
+    toggleHeaderMinimizes,
+    expandDelayMs
   };
 
   return `<!doctype html>
@@ -320,6 +328,7 @@ function buildRealisticGmailHtml(options = {}) {
       window.__activeDraftsCount = 0;
       window.__currentDraftsCount = CFG.baseDrafts;
       window.__sentMessages = [];
+      window.__noRecipientErrors = 0;
       window.__hashHistory = [window.location.hash];
       window.__composeSpawnLog = [];
       window.__badgesRendered = false;
@@ -468,11 +477,49 @@ function buildRealisticGmailHtml(options = {}) {
         const body = document.createElement('div');
         body.className = 'compose-body';
 
+        // Optional decoy inputs placed BEFORE To row to catch overbroad selectors (Cc/Bcc/photo/From)
+        let ccDecoyInput = null;
+        let photoDecoyInput = null;
+        let fromDecoyInput = null;
+        if (CFG.includeDecoyInputs) {
+          const ccWrap = document.createElement('div');
+          ccWrap.setAttribute('name', 'cc');
+          ccDecoyInput = document.createElement('input');
+          ccDecoyInput.setAttribute('peoplekit-id', 'pk-cc-' + composeId);
+          ccDecoyInput.className = 'agP aFw';
+          ccDecoyInput.type = 'text';
+          ccDecoyInput.setAttribute('role', 'combobox');
+          ccDecoyInput.setAttribute('aria-label', 'Cc recipients');
+          ccWrap.appendChild(ccDecoyInput);
+
+          photoDecoyInput = document.createElement('input');
+          photoDecoyInput.type = 'text';
+          photoDecoyInput.setAttribute('aria-label', 'Insert photo URL');
+
+          fromDecoyInput = document.createElement('input');
+          fromDecoyInput.type = 'text';
+          fromDecoyInput.setAttribute('role', 'combobox');
+          fromDecoyInput.setAttribute('aria-label', 'From alias');
+
+          body.append(ccWrap, photoDecoyInput, fromDecoyInput);
+        }
+
         // Collapsed PeopleKit Recipients row
         const recipientsRow = document.createElement('div');
         recipientsRow.className = 'aoD hl';
         recipientsRow.setAttribute('name', 'to');
         recipientsRow.setAttribute('aria-label', 'Recipients');
+
+        const chipContainer = document.createElement('div');
+        chipContainer.className = 'peoplekit-chips';
+        chipContainer.style.display = 'flex';
+        chipContainer.style.flexWrap = 'wrap';
+        chipContainer.style.gap = '4px';
+
+        const hiddenToInput = document.createElement('input');
+        hiddenToInput.type = 'hidden';
+        hiddenToInput.name = 'to';
+        hiddenToInput.value = '';
 
         const recipientsPlaceholder = document.createElement('div');
         recipientsPlaceholder.className = 'oL aDm';
@@ -484,6 +531,62 @@ function buildRealisticGmailHtml(options = {}) {
         toInput.type = 'text';
         toInput.setAttribute('role', 'combobox');
         toInput.setAttribute('aria-label', 'To recipients');
+
+        const committedRecipients = [];
+        let lastInputEventWasTrustedLike = !CFG.strictPeopleKit;
+
+        function commitRecipientChip() {
+          const val = String(toInput.value || '').trim();
+          if (!val || !val.includes('@')) return false;
+          if (CFG.strictPeopleKit && !lastInputEventWasTrustedLike) {
+            toInput.value = '';
+            return false;
+          }
+          if (!committedRecipients.includes(val)) {
+            committedRecipients.push(val);
+            const chip = document.createElement('span');
+            chip.className = 'vR';
+            chip.setAttribute('data-hovercard-id', val);
+            chip.setAttribute('email', val);
+            chip.textContent = val;
+            chipContainer.appendChild(chip);
+          }
+          hiddenToInput.value = committedRecipients.join(', ');
+          toInput.value = '';
+          return true;
+        }
+
+        if (CFG.strictPeopleKit) {
+          toInput.addEventListener('input', function (e) {
+            // Accept InputEvent (insertText / insertFromPaste) or execCommand('insertText')
+            if (e instanceof InputEvent || (e && typeof e.inputType === 'string' && e.inputType.length > 0)) {
+              lastInputEventWasTrustedLike = true;
+            }
+          });
+          toInput.addEventListener('paste', function (e) {
+            const txt = e.clipboardData && e.clipboardData.getData('text/plain');
+            if (txt) {
+              lastInputEventWasTrustedLike = true;
+              toInput.value = txt;
+            }
+          });
+          toInput.addEventListener('change', function () {
+            // Premature change on partial text without '@' wipes raw buffer like strict PeopleKit
+            const cur = String(toInput.value || '').trim();
+            if (cur && !cur.includes('@')) {
+              toInput.value = '';
+              lastInputEventWasTrustedLike = false;
+            }
+          });
+          toInput.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter' || e.key === 'Tab') {
+              commitRecipientChip();
+            }
+          });
+          toInput.addEventListener('blur', function () {
+            commitRecipientChip();
+          });
+        }
 
         if (CFG.collapseRecipients) {
           toInput.style.display = 'none';
@@ -512,7 +615,7 @@ function buildRealisticGmailHtml(options = {}) {
         recipientsRow.addEventListener('focus', expandRecipients);
         recipientsPlaceholder.addEventListener('click', expandRecipients);
 
-        recipientsRow.append(recipientsPlaceholder, toInput);
+        recipientsRow.append(chipContainer, hiddenToInput, recipientsPlaceholder, toInput);
 
         const subjInput = document.createElement('input');
         subjInput.name = 'subjectbox';
@@ -547,23 +650,40 @@ function buildRealisticGmailHtml(options = {}) {
           minMaxBtn.textContent = next ? '□' : '—';
         }
 
+        function toggleMinimizedWithOptionalDelay() {
+          const currentlyMin = pane.dataset.composeMinimized === 'true';
+          if (currentlyMin) {
+            userExpanded = true;
+            if (CFG.expandDelayMs > 0) {
+              setTimeout(() => setMinimized(false), CFG.expandDelayMs);
+            } else {
+              setMinimized(false);
+            }
+          } else {
+            setMinimized(true);
+          }
+        }
+
         minMaxBtn.addEventListener('click', function (e) {
           e.stopPropagation();
-          const currentlyMin = pane.dataset.composeMinimized === 'true';
-          if (currentlyMin) userExpanded = true;
-          setMinimized(!currentlyMin);
+          toggleMinimizedWithOptionalDelay();
         });
 
         popoutBtn.addEventListener('click', function (e) {
           e.stopPropagation();
           userExpanded = true;
-          setMinimized(false);
+          if (CFG.expandDelayMs > 0 && pane.dataset.composeMinimized === 'true') {
+            setTimeout(() => setMinimized(false), CFG.expandDelayMs);
+          } else {
+            setMinimized(false);
+          }
         });
 
         header.addEventListener('click', function () {
           if (pane.dataset.composeMinimized === 'true') {
-            userExpanded = true;
-            setMinimized(false);
+            toggleMinimizedWithOptionalDelay();
+          } else if (CFG.toggleHeaderMinimizes) {
+            setMinimized(true);
           }
         });
 
@@ -578,9 +698,23 @@ function buildRealisticGmailHtml(options = {}) {
           const sb = document.getElementById('ns-relay-sidebar');
           const sbStyle = sb ? window.getComputedStyle(sb) : null;
           const paneStyle = window.getComputedStyle(pane);
+          if (CFG.strictPeopleKit && committedRecipients.length === 0) {
+            window.__noRecipientErrors += 1;
+            const alertDlg = document.createElement('div');
+            alertDlg.setAttribute('role', 'alertdialog');
+            alertDlg.style.cssText = 'position:fixed;left:40px;top:40px;background:#fff;border:1px solid #d93025;padding:12px;z-index:9999;';
+            alertDlg.textContent = 'Error: Please specify at least one recipient.';
+            document.body.appendChild(alertDlg);
+            return;
+          }
+          const finalTo = committedRecipients.length > 0 ? committedRecipients.join(', ') : toInput.value;
           window.__sentMessages.push({
             composeId,
-            to: toInput.value,
+            to: finalTo,
+            committedChips: committedRecipients.slice(),
+            ccDecoy: ccDecoyInput ? ccDecoyInput.value : '',
+            photoDecoy: photoDecoyInput ? photoDecoyInput.value : '',
+            fromDecoy: fromDecoyInput ? fromDecoyInput.value : '',
             subject: subjInput.value,
             body: bodyEditor.innerHTML,
             hashAtSend: window.location.hash,

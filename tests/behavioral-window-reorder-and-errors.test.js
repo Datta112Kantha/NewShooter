@@ -415,7 +415,8 @@ test('3. Error isolation per-tab vs email-wide, SENT recovery, and fatal/BLOCKED
         });
       }, { tabId: tid, email: sharedEmail });
     }
-    await sleep(250);
+    // Allow gmail-driver.js initial boot poll (450ms) to finish before injecting FAILED
+    await sleep(650);
 
     // Tab 1 reports transient compose failure
     await sw.evaluate(async ({ tabId, email }) => {
@@ -747,6 +748,134 @@ test('5. Popup polish: #popupStatusMsg clears/updates on Open/Open Existing/Re-f
 
     await setLoginIds('one@gmail.com Pass1!\ntwo@gmail.com Pass2!');
     assert.equal(await popupPage.locator('#matchHint').innerText(), '2 IDs vs 1 tab');
+  } finally {
+    await context.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ── Test 6: Reorder Tabs Z-order Focus Staircase & URL-Hash Stability Across Repeat Reorders ──
+test('6. Reorder Tabs raises windows in strict slot staircase order (0 -> N-1 -> popup) and stays stable when same-email URLs mutate', async () => {
+  const { tmpDir, context, sw, extId } = await launchExtensionContext('ns-behav-reorder-focus-order-');
+
+  try {
+    await context.route('https://mail.google.com/**', (route) => {
+      route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        body: '<!doctype html><html><head><title>Inbox - same.user@gmail.com - Gmail</title></head><body><h1>Gmail</h1></body></html>'
+      });
+    });
+
+    const { popupPage, popupWinId } = await openPopupWindow(context, sw, extId);
+    await popupPage.selectOption('#tabNumber', '5');
+    await popupPage.click('#openTabsBtn');
+
+    // Wait for 5 mail windows to open
+    let mailWinIds = [];
+    for (let i = 0; i < 50; i++) {
+      mailWinIds = await sw.evaluate(async (pWinId) => {
+        const wins = await chrome.windows.getAll({ populate: true });
+        return wins
+          .filter((w) => w.id !== pWinId && (w.tabs || []).some((t) => /mail\.google\.com|accounts\.google\.com/i.test(t.url || t.pendingUrl || '')))
+          .map((w) => w.id)
+          .sort((a, b) => a - b);
+      }, popupWinId);
+      if (mailWinIds.length === 5) break;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    assert.equal(mailWinIds.length, 5, `Expected 5 mail windows, got ${mailWinIds.length}`);
+
+    // Wait for Playwright to attach ALL non-popup pages (1 initial + 5 opened = 6)
+    let pages = [];
+    for (let i = 0; i < 40; i++) {
+      pages = context.pages().filter((p) => p !== popupPage);
+      if (pages.length >= 6) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(pages.length >= 5, `Expected >= 5 Playwright pages, got ${pages.length}`);
+
+    // Navigate all non-popup pages to same-email mail URLs with different hashes, then read all mail/login window IDs
+    const initialHashes = ['#inbox', '#sent', '#drafts', '#inbox?compose=new', '#inbox', '#sent'];
+    await Promise.all(pages.map((p, idx) => p.goto(`https://mail.google.com/mail/u/0/${initialHashes[idx % initialHashes.length]}`, { waitUntil: 'load' })));
+
+    mailWinIds = await sw.evaluate(async (pWinId) => {
+      const wins = await chrome.windows.getAll({ populate: true });
+      return wins
+        .filter((w) => w.id !== pWinId && (w.tabs || []).some((t) => /mail\.google\.com|accounts\.google\.com/i.test(t.url || t.pendingUrl || '')))
+        .map((w) => w.id)
+        .sort((a, b) => a - b);
+    }, popupWinId);
+    assert.ok(mailWinIds.length >= 5, `Expected >= 5 mail windows, got ${mailWinIds.length}`);
+
+    // Instrument chrome.windows.update inside SW to record every focused: true call cleanly
+    await sw.evaluate(() => {
+      if (!globalThis.__origWinUpdate) {
+        globalThis.__origWinUpdate = chrome.windows.update.bind(chrome.windows);
+      }
+      globalThis.__focusTrace = [];
+      chrome.windows.update = (winId, info, ...rest) => {
+        if (info && info.focused === true) {
+          globalThis.__focusTrace.push(Number(winId));
+        }
+        return globalThis.__origWinUpdate(winId, info, ...rest);
+      };
+    });
+
+    const expectedFocusOrder = [...mailWinIds, popupWinId];
+    let baselineBounds = null;
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      // Deliberately scramble manual focus order before each reorder AND mutate tab 0's hash!
+      await sw.evaluate(async ([w2, w4, w0]) => {
+        await globalThis.__origWinUpdate(w2, { focused: true });
+        await globalThis.__origWinUpdate(w4, { focused: true });
+        await globalThis.__origWinUpdate(w0, { focused: true });
+        globalThis.__focusTrace = [];
+      }, [mailWinIds[2], mailWinIds[4], mailWinIds[0]]);
+
+      const nextHash = attempt === 1 ? '#sent' : (attempt === 2 ? '#inbox?compose=new' : '#drafts');
+      await pages[0].evaluate((h) => { window.location.hash = h; }, nextHash);
+      await new Promise((r) => setTimeout(r, 150));
+
+      const res = await popupPage.evaluate(async () =>
+        chrome.runtime.sendMessage({
+          action: 'REORDER_TABS',
+          hGap: 10,
+          vGap: 10,
+          screenWidth: 1440,
+          screenHeight: 900
+        })
+      );
+      assert.equal(res.ok, true);
+
+      const focusTrace = await sw.evaluate(() => globalThis.__focusTrace.slice());
+      assert.deepEqual(
+        focusTrace,
+        expectedFocusOrder,
+        `Attempt ${attempt}: expected strict staircase focus order ${JSON.stringify(expectedFocusOrder)}, got ${JSON.stringify(focusTrace)}`
+      );
+
+      const snap = await getWindowBoundsSnapshot(sw, mailWinIds);
+      const posByWin = Object.fromEntries(snap.map((w) => [w.id, `${w.left},${w.top}`]));
+      if (!baselineBounds) {
+        baselineBounds = posByWin;
+      } else {
+        assert.deepEqual(
+          posByWin,
+          baselineBounds,
+          `Attempt ${attempt}: window slot positions drifted/shuffled after URL hash change! baseline=${JSON.stringify(baselineBounds)} actual=${JSON.stringify(posByWin)}`
+        );
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    // Restore original chrome.windows.update
+    await sw.evaluate(() => {
+      if (globalThis.__origWinUpdate) {
+        chrome.windows.update = globalThis.__origWinUpdate;
+      }
+    });
   } finally {
     await context.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

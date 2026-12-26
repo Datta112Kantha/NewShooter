@@ -2032,8 +2032,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           } else if (!a.email && b.email) {
             return 1;
           }
-          const urlCmp = (a.url || '').localeCompare(b.url || '');
-          if (urlCmp !== 0) return urlCmp;
           if (a.windowId !== b.windowId) return Number(a.windowId) - Number(b.windowId);
           return Number(a.tab.id) - Number(b.tab.id);
         });
@@ -2083,9 +2081,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         const positionedWindows = new Set();
+        const orderedWindowIds = [];
         let winSlot = 0;
         const windowTabIndex = new Map();
 
+        // Pass 1: Restore non-normal windows and position all windows deterministically
         for (let i = 0; i < count; i++) {
           const item = mailItems[i];
           if (!positionedWindows.has(item.windowId)) {
@@ -2133,12 +2133,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               focused: false
             }).catch(() => { });
             positionedWindows.add(item.windowId);
+            orderedWindowIds.push(item.windowId);
             winSlot += 1;
           }
 
           const targetIdx = windowTabIndex.get(item.windowId) || 0;
           windowTabIndex.set(item.windowId, targetIdx + 1);
           await chrome.tabs.move(item.tab.id, { index: targetIdx }).catch(() => { });
+        }
+
+        // Pass 2: Focus mail windows strictly in slot order (0 -> N-1) so OS Z-order
+        // staircase matches the visual stagger/tile order on every reorder attempt.
+        for (const winId of orderedWindowIds) {
+          markProgrammaticWindowMove(winId);
+          await chrome.windows.update(winId, { focused: true }).catch(() => { });
+          await sleep(35);
         }
 
         // Never leave lastMovedMailWindowId pointing at the programmatic tail window;
@@ -2148,7 +2157,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           ? { left: reorderAnchor.left, top: reorderAnchor.top }
           : null;
 
+        // Pass 3: Bring Control Browser popup back on top of the reordered mail staircase
         if (popupWindowId !== null) {
+          await sleep(40);
           markProgrammaticWindowMove(popupWindowId);
           await chrome.windows.update(popupWindowId, { focused: true }).catch(() => { });
         }

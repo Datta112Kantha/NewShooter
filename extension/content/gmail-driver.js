@@ -20,16 +20,21 @@
   const TAGS = window.NewShooterTags;
   let abortFlag = false;
 
-  const TO_FIELD_SELECTOR = 'input.agP.aFw, input[peoplekit-id], input[aria-label="To" i], input[aria-label^="To " i], input[aria-label*="To recipients" i], input[aria-label*="To (" i], input[aria-label*="To:" i], textarea[name="to"]';
-  const COMPOSE_TO_FIELD_SELECTOR = `${TO_FIELD_SELECTOR}, input[aria-label*="To" i]:not([name="q"]):not([name="subjectbox"]):not([aria-label*="Search" i]), input[role="combobox"]:not([name="q"]):not([name="subjectbox"]):not([aria-label*="Search" i])`;
+  const TO_FIELD_SELECTOR_TIERS = [
+    'div[name="to"] input.agP.aFw, div[name="to"] input[peoplekit-id], input[aria-label="To recipients" i], input.agP.aFw[aria-label^="To" i], input[peoplekit-id][aria-label^="To" i]',
+    'input.agP.aFw, input[peoplekit-id]',
+    'textarea[name="to"], input[name="to"]:not([type="hidden"]), input[aria-label="To" i], input[aria-label^="To " i], input[aria-label^="To:" i], input[aria-label*="To (" i]'
+  ];
   const COMPOSE_CONTAINER_SELECTOR = '.AD, .nH.Hd, div[role="dialog"]';
   const RECIPIENTS_ROW_SELECTOR = 'div.aoD.hl, div[name="to"], [aria-label="Recipients" i], [aria-label*="Recipients" i], .aoD, .aH9, .oL.aDm';
   const SUBJECT_SELECTOR = 'input[name="subjectbox"], input[aria-label*="Subject" i]';
   const BODY_SELECTOR = 'div.Am.Al.editable, div[aria-label*="Message Body" i][contenteditable="true"], div[role="textbox"][contenteditable="true"]';
+  const SEND_BTN_SELECTOR = 'div[role="button"][aria-label^="Send" i], div[role="button"][aria-label*="Send" i][data-tooltip*="Send" i], .T-I.J-J5-Ji.aoO.v7.T-I-atl.L3, div[role="button"][aria-label*="Send" i]';
   const COMPOSE_BTN_SELECTORS = [
     'div[gh="cm"]',
     '[role="button"][gh="cm"]',
     '.T-I.T-I-KE.L3',
+    '.z0 > div[role="button"]',
     'div[role="navigation"] [role="button"][gh="cm"]',
     '[data-action="compose"]',
     'div[jscontroller] [aria-label*="Compose" i]',
@@ -209,16 +214,46 @@
     return Boolean(el && el.isConnected && !el.closest('#ns-relay-sidebar') && DOM.isElementVisible(el));
   }
 
+  function isValidToFieldCandidate(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.closest('#ns-relay-sidebar')) return false;
+    if (el.closest('[name="cc"], [name="bcc"]')) return false;
+    if (el.matches('input[name="q"], input[name="subjectbox"], input[type="hidden"]')) return false;
+    const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('name') || ''} ${el.getAttribute('placeholder') || ''}`;
+    if (/\b(cc|bcc|from|search|subject|photo)\b/i.test(label)) return false;
+    return DOM.isElementVisible(el);
+  }
+
   function findVisibleToField(rootNode = document) {
-    const isScoped = rootNode && rootNode !== document;
-    const selector = isScoped ? COMPOSE_TO_FIELD_SELECTOR : TO_FIELD_SELECTOR;
-    const candidates = rootNode.querySelectorAll(selector);
-    for (const el of candidates) {
-      if (el.closest('#ns-relay-sidebar')) continue;
-      if (el.matches('input[name="q"], input[aria-label*="Search" i]')) continue;
-      if (DOM.isElementVisible(el)) return el;
+    const scope = rootNode || document;
+    for (const tierSel of TO_FIELD_SELECTOR_TIERS) {
+      const candidates = scope.querySelectorAll(tierSel);
+      for (const el of candidates) {
+        if (isValidToFieldCandidate(el)) return el;
+      }
     }
     return null;
+  }
+
+  function isPaneActuallyOpen(pane) {
+    if (!pane || !pane.isConnected || pane.closest('#ns-relay-sidebar')) return false;
+    if (!DOM.isElementVisible(pane)) return false;
+    if (pane.dataset?.composeMinimized === 'true') return false;
+    const hasVisibleTo = Boolean(findVisibleToField(pane));
+    const hasVisibleSubj = Array.from(pane.querySelectorAll(SUBJECT_SELECTOR)).some(isComposeElementVisible);
+    const hasVisibleBody = Array.from(pane.querySelectorAll(BODY_SELECTOR)).some(isComposeElementVisible);
+    const hasVisibleSend = Array.from(pane.querySelectorAll(SEND_BTN_SELECTOR)).some(isComposeElementVisible);
+    const hasVisibleRecipientsRow = Array.from(pane.querySelectorAll(RECIPIENTS_ROW_SELECTOR)).some(isComposeElementVisible);
+    return hasVisibleTo || hasVisibleSubj || hasVisibleBody || hasVisibleSend || hasVisibleRecipientsRow;
+  }
+
+  function isPaneActuallyMinimized(pane) {
+    if (!pane || !pane.isConnected || pane.closest('#ns-relay-sidebar')) return false;
+    if (!DOM.isElementVisible(pane)) return false;
+    if (isPaneActuallyOpen(pane)) return false;
+    if (pane.dataset?.composeMinimized === 'true') return true;
+    const rect = pane.getBoundingClientRect();
+    return rect.height >= 16 && rect.height < 120;
   }
 
   /**
@@ -229,13 +264,7 @@
     const panes = document.querySelectorAll(COMPOSE_CONTAINER_SELECTOR);
     for (let i = panes.length - 1; i >= 0; i--) {
       const pane = panes[i];
-      if (!pane || !pane.isConnected || pane.closest('#ns-relay-sidebar')) continue;
-      if (!DOM.isElementVisible(pane)) continue;
-      const hasVisibleTo = Boolean(findVisibleToField(pane));
-      const hasVisibleSubj = Array.from(pane.querySelectorAll(SUBJECT_SELECTOR)).some(isComposeElementVisible);
-      const hasVisibleBody = Array.from(pane.querySelectorAll(BODY_SELECTOR)).some(isComposeElementVisible);
-      const hasVisibleRecipientsRow = Array.from(pane.querySelectorAll(RECIPIENTS_ROW_SELECTOR)).some(isComposeElementVisible);
-      if (hasVisibleTo || hasVisibleSubj || hasVisibleBody || hasVisibleRecipientsRow) {
+      if (isPaneActuallyOpen(pane)) {
         return pane;
       }
     }
@@ -296,21 +325,40 @@
     ));
     return panes.filter((pane) => {
       if (!pane || !pane.isConnected || pane.closest('#ns-relay-sidebar')) return false;
-      return Boolean(
+      const looksLikeCompose = Boolean(
         pane.classList.contains('AD') ||
         pane.classList.contains('Hd') ||
         pane.dataset.composeMinimized === 'true' ||
         pane.querySelector('input[name="subjectbox"], .Hm, .Hp, .aYF, [aria-label*="New Message" i], [aria-label*="Maximize" i], [aria-label*="Maximise" i], [aria-label*="Expand" i]') ||
         /new message|compose/i.test(pane.getAttribute('aria-label') || '')
       );
+      return looksLikeCompose && isPaneActuallyMinimized(pane);
     });
+  }
+
+  function isSafeExpandTarget(el) {
+    if (!isComposeElementVisible(el)) return false;
+    const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('data-tooltip') || ''} ${el.getAttribute('title') || ''}`;
+    if (/\b(minimi[sz]e|close|discard|delete|trash|save\s*&\s*close)\b/i.test(label)) return false;
+    return true;
+  }
+
+  async function waitForPaneToOpen(pane, timeoutMs = 800) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (isPaneActuallyOpen(pane) || findAnyVisibleComposeDialog()) {
+        return true;
+      }
+      await DOM.sleep(80);
+    }
+    return isPaneActuallyOpen(pane) || Boolean(findAnyVisibleComposeDialog());
   }
 
   async function checkOpenOrExpandedCompose(scope = null) {
     if (findVisibleToField(document)) return true;
-    const openDialog = findAnyVisibleComposeDialog() || (scope && scope.isConnected && DOM.isElementVisible(scope) && Array.from(scope.querySelectorAll(`${SUBJECT_SELECTOR}, ${BODY_SELECTOR}, ${RECIPIENTS_ROW_SELECTOR}`)).some(isComposeElementVisible) ? scope : null);
+    const openDialog = (scope && isPaneActuallyOpen(scope) ? scope : null) || findAnyVisibleComposeDialog();
     if (openDialog) {
-      await ensureToFieldExpanded(openDialog, 1000);
+      await ensureToFieldExpanded(openDialog, 1200);
       return true;
     }
     return false;
@@ -319,16 +367,17 @@
   /**
    * Detects a minimized Gmail "New Message" compose bar (where the dialog header
    * is visible at the bottom-right, but the To/Subject/Body inputs are hidden)
-   * and expands it using native DOM clicks.
+   * and expands it without double-toggling it back into a minimized state.
    */
   async function restoreMinimizedCompose() {
     if (await checkOpenOrExpandedCompose()) return true;
 
     const panes = findMinimizedComposePanes();
     const expandGroups = [
-      'button.Hl, .Hl, button[aria-label*="Maximi" i], img[aria-label*="Maximi" i], [role="button"][aria-label*="Maximi" i], [data-tooltip*="Maximi" i]',
+      'button[aria-label*="Maximi" i], img[aria-label*="Maximi" i], [role="button"][aria-label*="Maximi" i], [data-tooltip*="Maximi" i]',
       'button[aria-label*="Expand" i], img[aria-label*="Expand" i], [role="button"][aria-label*="Expand" i], [data-tooltip*="Expand" i]',
       'button[aria-label*="Restore" i], img[aria-label*="Restore" i], [role="button"][aria-label*="Restore" i], [data-tooltip*="Restore" i]',
+      'button.Hl, .Hl',
       'button.Hq, .Hq, button[aria-label*="Full screen" i], img[aria-label*="Full screen" i], [data-tooltip*="Full screen" i]'
     ];
 
@@ -336,31 +385,44 @@
       const pane = panes[i];
       if (!pane || !pane.isConnected) continue;
       if (await checkOpenOrExpandedCompose(pane)) return true;
+      if (!isPaneActuallyMinimized(pane)) continue;
 
-      // 1. Try explicit Maximize / Maximise / Expand / Restore / Pop-out buttons on the minimized bar
+      // 1. Try explicit Maximize / Maximise / Expand / Restore / Pop-out buttons (never Minimize!)
       for (const groupSel of expandGroups) {
-        const expandBtn = Array.from(pane.querySelectorAll(groupSel)).find((el) => isComposeElementVisible(el));
+        if (!isPaneActuallyMinimized(pane)) break;
+        const expandBtn = Array.from(pane.querySelectorAll(groupSel)).find(isSafeExpandTarget);
         if (expandBtn) {
           DOM.simulateClick(expandBtn);
-          await DOM.sleep(300);
-          if (await checkOpenOrExpandedCompose(pane)) return true;
+          if (await waitForPaneToOpen(pane, 800)) {
+            const target = isPaneActuallyOpen(pane) ? pane : findAnyVisibleComposeDialog();
+            if (target) await ensureToFieldExpanded(target, 1200);
+            return true;
+          }
         }
       }
 
       // 2. Clicking the minimized Gmail title bar (.Hm / .Hp / .aYF / .hy / heading / .a3E) expands it
-      const headerBar = Array.from(pane.querySelectorAll('.Hm, .Hp, .aYF, .hy, [role="heading"], .a3E'))
-        .find((el) => isComposeElementVisible(el));
-      if (headerBar) {
-        DOM.simulateClick(headerBar);
-        await DOM.sleep(350);
-        if (await checkOpenOrExpandedCompose(pane)) return true;
+      if (isPaneActuallyMinimized(pane)) {
+        const headerBar = Array.from(pane.querySelectorAll('.Hm, .Hp, .aYF, .hy, [role="heading"], .a3E'))
+          .find(isSafeExpandTarget);
+        if (headerBar) {
+          DOM.simulateClick(headerBar);
+          if (await waitForPaneToOpen(pane, 800)) {
+            const target = isPaneActuallyOpen(pane) ? pane : findAnyVisibleComposeDialog();
+            if (target) await ensureToFieldExpanded(target, 1200);
+            return true;
+          }
+        }
       }
 
-      // 3. Fallback: click the minimized bar root if visible
-      if (isComposeElementVisible(pane)) {
+      // 3. Fallback: click the minimized bar root only if still minimized
+      if (isPaneActuallyMinimized(pane)) {
         DOM.simulateClick(pane);
-        await DOM.sleep(300);
-        if (await checkOpenOrExpandedCompose(pane)) return true;
+        if (await waitForPaneToOpen(pane, 800)) {
+          const target = isPaneActuallyOpen(pane) ? pane : findAnyVisibleComposeDialog();
+          if (target) await ensureToFieldExpanded(target, 1200);
+          return true;
+        }
       }
     }
 
@@ -445,20 +507,24 @@
       if (await waitForComposeAfterTrigger(2500)) return true;
     }
 
-    // 4. Fallback a) Expand collapsed left navigation drawer via hamburger menu
+    // 4. Fallback a) Expand collapsed left navigation drawer via hamburger menu ONLY if Compose is hidden
     if (await ensureExistingComposeReady()) return true;
-    const menuBtn = document.querySelector(
-      'button[aria-label*="Main menu" i], [aria-label*="Main menu" i][role="button"], div[aria-label*="Main menu" i]'
-    );
-    if (menuBtn) {
-      DOM.simulateClick(menuBtn);
-      await DOM.sleep(300);
-      if (await ensureExistingComposeReady()) return true;
-      composeBtn = await DOM.waitForElement(COMPOSE_BTN_SELECTORS, 2000);
-      if (composeBtn) {
+    const hasVisibleComposeBtn = Array.from(document.querySelectorAll(COMPOSE_BTN_SELECTORS))
+      .some((el) => isComposeElementVisible(el));
+    if (!hasVisibleComposeBtn) {
+      const menuBtn = document.querySelector(
+        'button[aria-label*="Main menu" i], [aria-label*="Main menu" i][role="button"], div[aria-label*="Main menu" i]'
+      );
+      if (menuBtn) {
+        DOM.simulateClick(menuBtn);
+        await DOM.sleep(300);
         if (await ensureExistingComposeReady()) return true;
-        DOM.simulateClick(composeBtn);
-        if (await waitForComposeAfterTrigger(2500)) return true;
+        composeBtn = await DOM.waitForElement(COMPOSE_BTN_SELECTORS, 2000);
+        if (composeBtn) {
+          if (await ensureExistingComposeReady()) return true;
+          DOM.simulateClick(composeBtn);
+          if (await waitForComposeAfterTrigger(2500)) return true;
+        }
       }
     }
 
@@ -561,30 +627,145 @@
       }
 
       const ensureExpandedIfMinimized = async (currentScope) => {
-        const looksMinimized = currentScope && currentScope !== document && (
-          currentScope.dataset?.composeMinimized === 'true' ||
-          !findAnyVisibleComposeDialog()
-        );
-        if (looksMinimized && findMinimizedComposePanes().length > 0) {
+        const isDocOrClosed = !currentScope || currentScope === document
+          || currentScope.dataset?.composeMinimized === 'true'
+          || !isPaneActuallyOpen(currentScope);
+        if (isDocOrClosed && findMinimizedComposePanes().length > 0) {
           await restoreMinimizedCompose();
-          return findActiveComposeDialog() || currentScope;
+          return findActiveComposeDialog() || currentScope || document;
         }
-        return currentScope;
+        return currentScope || document;
+      };
+
+      const hasCommittedRecipientChip = (currentScope, emailAddr) => {
+        const needle = String(emailAddr || '').trim().toLowerCase();
+        if (!needle) return false;
+        const root = currentScope || document;
+        const chips = root.querySelectorAll('[data-hovercard-id], [email], [data-name], .vR, .afV, span[email], div[role="option"][data-hovercard-id]');
+        for (const chip of chips) {
+          if (chip.closest('#ns-relay-sidebar') || chip.closest('[name="cc"], [name="bcc"]')) continue;
+          const attrText = [
+            chip.getAttribute('data-hovercard-id'),
+            chip.getAttribute('email'),
+            chip.getAttribute('data-name'),
+            chip.textContent
+          ].filter(Boolean).join(' ').toLowerCase();
+          if (attrText.includes(needle)) return true;
+        }
+        const hiddenTo = root.querySelectorAll('input[name="to"], textarea[name="to"]');
+        for (const inp of hiddenTo) {
+          if (inp.closest('#ns-relay-sidebar')) continue;
+          if (String(inp.value || '').toLowerCase().includes(needle)) return true;
+        }
+        return false;
+      };
+
+      const hasRecipientPresent = (currentScope, emailAddr, activeInput) => {
+        const needle = String(emailAddr || '').trim().toLowerCase();
+        if (!needle) return false;
+        if (hasCommittedRecipientChip(currentScope, needle)) return true;
+        const field = (activeInput && activeInput.isConnected ? activeInput : null) || findVisibleToField(currentScope);
+        if (field && String(field.value || '').toLowerCase().includes(needle)) return true;
+        return false;
+      };
+
+      const enterGmailRecipient = async (initialScope, emailAddr) => {
+        const needle = String(emailAddr || '').trim().toLowerCase();
+        let currentScope = initialScope;
+
+        for (let attempt = 0; attempt < 3; attempt++) {
+          currentScope = await ensureExpandedIfMinimized(currentScope);
+          let toField = findVisibleToField(currentScope)
+            || await ensureToFieldExpanded(currentScope, 2000)
+            || await waitForVisibleToField(2500, currentScope);
+          if (!toField) {
+            currentScope = findActiveComposeDialog() || currentScope;
+            toField = findVisibleToField(currentScope) || await ensureToFieldExpanded(currentScope, 1500);
+          }
+          if (!toField) continue;
+
+          DOM.simulateClick(toField);
+          try { toField.focus(); } catch {}
+          await DOM.sleep(60);
+
+          // 1. Prefer native browser execCommand('insertText') which fires authentic PeopleKit InputEvents
+          let inserted = false;
+          try {
+            if (typeof toField.select === 'function') toField.select();
+            else document.execCommand('selectAll', false);
+            document.execCommand('insertText', false, emailAddr);
+            if (String(toField.value || '').toLowerCase().includes(needle) || hasCommittedRecipientChip(currentScope, needle)) {
+              inserted = true;
+            }
+          } catch {}
+
+          // 2. Fallback: synthetic paste ClipboardEvent + InputEvent
+          if (!inserted) {
+            try {
+              const dt = new DataTransfer();
+              dt.setData('text/plain', emailAddr);
+              const pasteEvt = new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt
+              });
+              toField.dispatchEvent(pasteEvt);
+              if (!String(toField.value || '').toLowerCase().includes(needle) && !hasCommittedRecipientChip(currentScope, needle)) {
+                DOM.setNativeInputValue(toField, emailAddr, {
+                  dispatchChange: false,
+                  inputType: 'insertFromPaste',
+                  data: emailAddr
+                });
+              }
+              if (String(toField.value || '').toLowerCase().includes(needle) || hasCommittedRecipientChip(currentScope, needle)) {
+                inserted = true;
+              }
+            } catch {}
+          }
+
+          // 3. Fallback: organic character-by-character InputEvent typing
+          if (!inserted) {
+            await DOM.typeOrganic(toField, emailAddr, { useCdp: false, fast: true });
+          }
+
+          await DOM.sleep(120);
+          DOM.pressEnter(toField);
+          await DOM.sleep(140);
+
+          // If raw text was not yet converted into a PeopleKit chip, also trigger Tab + blur/focusout
+          if (!hasCommittedRecipientChip(currentScope, needle) && String(toField.value || '').toLowerCase().includes(needle)) {
+            const tabInit = {
+              key: 'Tab',
+              code: 'Tab',
+              keyCode: 9,
+              which: 9,
+              bubbles: true,
+              cancelable: true,
+              view: window
+            };
+            toField.dispatchEvent(new KeyboardEvent('keydown', tabInit));
+            toField.dispatchEvent(new KeyboardEvent('keyup', tabInit));
+            toField.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+            toField.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
+            await DOM.sleep(120);
+          }
+
+          if (hasRecipientPresent(currentScope, needle, toField)) {
+            return { ok: true, scope: currentScope };
+          }
+          await DOM.sleep(180);
+        }
+        return { ok: false, scope: currentScope };
       };
 
       let scope = findActiveComposeDialog() || document;
-      const toField = findVisibleToField(scope)
-        || await ensureToFieldExpanded(scope, 2500)
-        || await waitForVisibleToField(6000, scope);
-      if (!toField) throw new Error('Recipient To field not found');
+      const recipientRes = await enterGmailRecipient(scope, recipientEmail);
+      scope = recipientRes.scope;
+      if (!recipientRes.ok) {
+        throw new Error('Recipient To field did not accept email');
+      }
 
-      // Native DOM typing + Enter + blur (matching original srv.js, zero CDP infobar)
-      await DOM.typeOrganic(toField, recipientEmail, { useCdp: false, fast: true });
-      await DOM.sleep(100);
-      DOM.pressEnter(toField);
-      await DOM.sleep(150);
-
-      const subjSelector = 'input[name="subjectbox"], input[aria-label*="Subject" i]';
+      const subjSelector = SUBJECT_SELECTOR;
       if (!Array.from(scope.querySelectorAll(subjSelector)).some(isComposeElementVisible)) {
         scope = await ensureExpandedIfMinimized(scope);
       }
@@ -594,7 +775,7 @@
       if (!subjField) throw new Error('Subject input not found');
       await DOM.typeOrganic(subjField, resolved.subject, { useCdp: false, fast: true });
 
-      const bodySelector = 'div.Am.Al.editable, div[aria-label*="Message Body" i][contenteditable="true"], div[role="textbox"][contenteditable="true"]';
+      const bodySelector = BODY_SELECTOR;
       if (!Array.from(scope.querySelectorAll(bodySelector)).some(isComposeElementVisible)) {
         scope = await ensureExpandedIfMinimized(scope);
       }
@@ -622,7 +803,16 @@
         return { ok: false, aborted: true };
       }
 
-      const sendSelector = 'div[role="button"][aria-label^="Send" i], div[role="button"][aria-label*="Send" i][data-tooltip*="Send" i], .T-I.J-J5-Ji.aoO.v7.T-I-atl.L3, div[role="button"][aria-label*="Send" i]';
+      // Final safeguard: if Gmail wiped uncommitted To text when Subject/Body took focus, re-enter before Send
+      if (!hasRecipientPresent(scope, recipientEmail, null)) {
+        const retryRec = await enterGmailRecipient(scope, recipientEmail);
+        scope = retryRec.scope;
+        if (!retryRec.ok) {
+          throw new Error('Recipient To field did not persist before send');
+        }
+      }
+
+      const sendSelector = SEND_BTN_SELECTOR;
       let sendBtn = Array.from(scope.querySelectorAll(sendSelector)).find((el) => DOM.isElementVisible(el));
       if (!sendBtn) {
         scope = await ensureExpandedIfMinimized(scope);
@@ -632,6 +822,16 @@
       if (!sendBtn) throw new Error('Send button not found');
       DOM.simulateClick(sendBtn);
       await DOM.sleep(1200);
+
+      // Catch Gmail's "Please specify at least one recipient." error dialog instead of falsely reporting SENT
+      const alerts = document.querySelectorAll('[role="alertdialog"], div[role="dialog"]:not(.AD):not(.Hd)');
+      for (const dlg of alerts) {
+        if (!dlg.isConnected || dlg.closest('#ns-relay-sidebar') || !DOM.isElementVisible(dlg)) continue;
+        const txt = String(dlg.innerText || dlg.textContent || '');
+        if (/please\s+(specify|add)\s+at\s+least\s+one\s+recipient/i.test(txt)) {
+          throw new Error('Gmail rejected send: Please specify at least one recipient');
+        }
+      }
 
       const folders = scrapeFolderCounts();
       if (folders.isBlocked) {

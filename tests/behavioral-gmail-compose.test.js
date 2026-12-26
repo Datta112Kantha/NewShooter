@@ -398,3 +398,122 @@ test('Behavioral Realistic Gmail 500x400 @ 0.7 zoom: single-compose, collapsed R
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Behavioral Strict PeopleKit + Hidden/Minimized Compose (4 consecutive sends, delayed expand, decoy Cc/photo/From inputs, zero no-recipient errors)', { timeout: 60000 }, async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-strict-peoplekit-'));
+  const extDir = path.resolve(__dirname, '../extension');
+  const app = createServer({
+    port: 0,
+    dataDir: path.join(tmpDir, 'data'),
+    profilesRoot: path.join(tmpDir, 'profiles'),
+    headless: true
+  });
+  const addr = await app.start(0, '127.0.0.1');
+  const wsUrl = `ws://127.0.0.1:${addr.port}`;
+
+  const profileDir = path.join(tmpDir, 'ext-profile');
+  fs.mkdirSync(profileDir, { recursive: true });
+  let context = null;
+  try {
+    context = await chromium.launchPersistentContext(profileDir, {
+      channel: 'chromium',
+      headless: true,
+      viewport: { width: 500, height: 400 },
+      ignoreDefaultArgs: ['--disable-extensions'],
+      args: [`--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`]
+    });
+    let sw = context.serviceWorkers()[0];
+    if (!sw) sw = await context.waitForEvent('serviceworker', { timeout: 10000 });
+    const extId = sw.url().split('/')[2];
+
+    const popupPage = await context.newPage();
+    await popupPage.goto(`chrome-extension://${extId}/popup/popup.html`, { waitUntil: 'load' });
+    await popupPage.click('#openSettingsBtn');
+    await popupPage.fill('#setWsUrl', wsUrl);
+    await popupPage.selectOption('#setTypingSpeed', 'instant');
+    await popupPage.click('#settingsForm button[type="submit"]');
+    await popupPage.waitForFunction(() => !document.getElementById('automationSettingsDialog').open);
+    await popupPage.close();
+
+    for (let i = 0; i < 30; i++) {
+      const open = await sw.evaluate(() => Boolean(ws && ws.readyState === WebSocket.OPEN));
+      if (open) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    const strictEmail = 'strict.pk@gmail.com';
+    await context.route('https://mail.google.com/mail/u/8/**', (route) => {
+      route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        body: buildRealisticGmailHtml({
+          email: strictEmail,
+          folderTitle: 'Inbox',
+          baseInbox: 50,
+          baseDrafts: 2,
+          autoMinimizeThreshold: 450,
+          autoMinimizeDelayMs: 30,
+          collapseRecipients: true,
+          initialComposeOpen: true,
+          zoom: 0.7,
+          recipientExpandDelayMs: 60,
+          strictPeopleKit: true,
+          includeDecoyInputs: true,
+          toggleHeaderMinimizes: true,
+          expandDelayMs: 350
+        })
+      });
+    });
+
+    const page = await context.newPage();
+    await page.goto('https://mail.google.com/mail/u/8/#inbox', { waitUntil: 'load' });
+    await page.waitForSelector('#ns-relay-sidebar.ns-docked-inline', { timeout: 8000 });
+    assert.ok(await waitForOnlineTab(app, strictEmail), 'Expected strict.pk@gmail.com INBOX_READY');
+
+    // Run 4 consecutive sends starting from hidden/minimized Compose box each time
+    const targets = ['pk1@example.com', 'pk2@example.com', 'pk3@example.com', 'pk4@example.com'];
+    for (let idx = 0; idx < targets.length; idx++) {
+      // Force any open pane minimized before send (or spawn a fresh minimized one on #2-#4)
+      await page.evaluate(() => {
+        const pane = document.querySelector('#composeDock .AD');
+        if (pane && pane.dataset.composeMinimized !== 'true') {
+          const btn = pane.querySelector('button.Hl');
+          if (btn) btn.click();
+        }
+      });
+      await new Promise((r) => setTimeout(r, 120));
+
+      await page.fill('#ns-sidebar-recipients', targets[idx]);
+      await page.fill('#ns-sidebar-subject', `Strict PK #${idx + 1}`);
+      await page.fill('#ns-sidebar-message', `Body ${idx + 1}`);
+      await page.click('#ns-sidebar-start');
+
+      await page.waitForFunction(
+        (expectedLen) => (window.__sentMessages || []).length === expectedLen
+          && document.getElementById('ns-sidebar-start')?.textContent === 'Start',
+        idx + 1,
+        { timeout: 15000 }
+      );
+    }
+
+    const result = await page.evaluate(() => ({
+      sent: window.__sentMessages,
+      noRecipientErrors: window.__noRecipientErrors
+    }));
+    assert.equal(result.noRecipientErrors, 0, 'Must NEVER trigger "Please specify at least one recipient"');
+    assert.equal(result.sent.length, 4);
+    assert.deepEqual(result.sent.map((m) => m.to), targets);
+    for (let i = 0; i < 4; i++) {
+      assert.deepEqual(result.sent[i].committedChips, [targets[i]], `Send #${i + 1} must commit a PeopleKit chip`);
+      assert.equal(result.sent[i].ccDecoy, '', 'Must never type recipient into Cc decoy input');
+      assert.equal(result.sent[i].photoDecoy, '', 'Must never type recipient into Insert photo URL decoy input');
+      assert.equal(result.sent[i].fromDecoy, '', 'Must never type recipient into From combobox decoy input');
+    }
+
+    await page.close();
+  } finally {
+    if (context) await context.close();
+    await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

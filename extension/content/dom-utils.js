@@ -34,19 +34,39 @@
     return el.isContentEditable ? (el.textContent || '') : (el.value ?? '');
   }
 
-  function setNativeInputValue(input, value) {
+  function dispatchInputEvent(target, inputType = 'insertText', data = null) {
+    try {
+      if (typeof InputEvent === 'function') {
+        target.dispatchEvent(new InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          inputType,
+          data
+        }));
+        return;
+      }
+    } catch {}
+    target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  }
+
+  function setNativeInputValue(input, value, opts = {}) {
     if (!input) return;
+    const dispatchChange = opts.dispatchChange !== false;
+    const inputType = opts.inputType || 'insertText';
+    const data = opts.data !== undefined ? opts.data : null;
     if (input.isContentEditable) {
       input.textContent = String(value ?? '');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
+      dispatchInputEvent(input, inputType, data);
       return;
     }
     const proto = Object.getPrototypeOf(input);
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
     if (desc && desc.set) desc.set.call(input, value);
     else input.value = value;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
+    dispatchInputEvent(input, inputType, data);
+    if (dispatchChange) {
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
   }
 
   function simulateClick(el) {
@@ -54,8 +74,40 @@
     const rect = el.getBoundingClientRect();
     const x = Math.round(rect.left + rect.width / 2);
     const y = Math.round(rect.top + rect.height / 2);
-    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: x, clientY: y }));
-    el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+    const ptrDownInit = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true,
+      button: 0,
+      buttons: 1,
+      clientX: x,
+      clientY: y
+    };
+    const ptrUpInit = { ...ptrDownInit, buttons: 0 };
+    const mouseDownInit = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      button: 0,
+      buttons: 1,
+      detail: 1,
+      clientX: x,
+      clientY: y
+    };
+    const mouseUpInit = { ...mouseDownInit, buttons: 0 };
+    if (typeof PointerEvent === 'function') {
+      try { el.dispatchEvent(new PointerEvent('pointerdown', ptrDownInit)); } catch {}
+    }
+    el.dispatchEvent(new MouseEvent('mousedown', mouseDownInit));
+    if (typeof PointerEvent === 'function') {
+      try { el.dispatchEvent(new PointerEvent('pointerup', ptrUpInit)); } catch {}
+    }
+    el.dispatchEvent(new MouseEvent('mouseup', mouseUpInit));
     el.click();
     return { x, y };
   }
@@ -76,7 +128,7 @@
   async function typeOrganic(el, text, opts = {}) {
     el.focus();
     if (opts.clear !== false) {
-      setNativeInputValue(el, '');
+      setNativeInputValue(el, '', { dispatchChange: false, inputType: 'deleteContentBackward', data: null });
       el.focus();
     }
     const str = String(text || '');
@@ -91,8 +143,15 @@
       } catch {}
     }
     for (let i = 0; i < str.length; i++) {
-      setNativeInputValue(el, str.slice(0, i + 1));
+      setNativeInputValue(el, str.slice(0, i + 1), {
+        dispatchChange: false,
+        inputType: 'insertText',
+        data: str[i]
+      });
       await sleep(opts.fast ? 8 : 15 + Math.random() * 15);
+    }
+    if (!el.isContentEditable) {
+      el.dispatchEvent(new Event('change', { bubbles: true }));
     }
     return { ok: true, method: 'dom' };
   }
