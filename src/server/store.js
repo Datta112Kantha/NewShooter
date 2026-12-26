@@ -457,16 +457,33 @@ class RelayStore {
 
     let prev = this.state.onlineTabs[key] || {};
 
-    // Deduplicate only within the same clientId scope so distinct Chrome profiles coexist
+    // Deduplicate only within the same clientId scope so distinct Chrome profiles coexist;
+    // also migrate any keyless legacy `tab_<id>` row when a profile-scoped clientId claims it.
     if (hasTabId) {
+      const incomingEmail = String(tabData.email || '').trim().toLowerCase();
       for (const [k, existing] of Object.entries(this.state.onlineTabs)) {
         if (!existing || k === key) continue;
         const existingClientId = String(existing.clientId || '').trim();
-        if (existingClientId === clientId && (existing.tabId === tabId || String(existing.tabId) === String(tabId))) {
+        const sameTabId = existing.tabId === tabId || String(existing.tabId) === String(tabId);
+        if (!sameTabId) continue;
+
+        if (existingClientId === clientId) {
           if (!prev || Object.keys(prev).length === 0) {
             prev = existing;
           }
           delete this.state.onlineTabs[k];
+        } else if (clientId && !existingClientId && k === `tab_${tabId}`) {
+          const existingEmail = String(existing.email || '').trim().toLowerCase();
+          const emailCompatible = !existingEmail || !incomingEmail || existingEmail === incomingEmail
+            || /login pending|pending login|unauth/.test(existingEmail);
+          if (emailCompatible) {
+            if (!prev || Object.keys(prev).length === 0) {
+              prev = existing;
+            } else if (!prev.dataAllocated && existing.dataAllocated) {
+              prev = { ...existing, ...prev, dataAllocated: existing.dataAllocated };
+            }
+            delete this.state.onlineTabs[k];
+          }
         }
       }
     }
@@ -601,18 +618,35 @@ class RelayStore {
   allocateDataForTabs(recordsPerTab) {
     const perTab = Math.max(1, Number(recordsPerTab || this.state.recordsPerTab || 5));
     this.state.recordsPerTab = perTab;
-    const tabs = this.listOnlineTabs().filter((t) => !t.isBlocked && t.isActive);
+    const tabs = this.listOnlineTabs().filter((t) => !t.isBlocked && t.isActive && !isLoginStageTab(t));
     const total = this.state.dataList.length;
     const allocations = [];
     let cursor = this.state.dataCursor;
 
-    for (const tab of tabs) {
-      if (cursor >= total) break;
-      const slice = this.state.dataList.slice(cursor, cursor + perTab);
-      cursor += slice.length;
+    if (tabs.length === 0 || cursor >= total) {
+      this.save();
+      return { allocations, remaining: Math.max(0, total - cursor), cursor };
+    }
+
+    // Balanced round-robin distribution across all ready tabs (up to perTab each)
+    // so small/medium batches spread across every open browser instance instead of
+    // piling 100% onto Tab #1 while other instances stay idle.
+    const available = Math.max(0, total - cursor);
+    const maxTake = Math.min(available, tabs.length * perTab);
+    const buckets = tabs.map(() => []);
+    for (let i = 0; i < maxTake; i++) {
+      buckets[i % tabs.length].push(this.state.dataList[cursor + i]);
+    }
+    cursor += maxTake;
+
+    for (let i = 0; i < tabs.length; i++) {
+      const tab = tabs[i];
+      const slice = buckets[i];
       if (slice.length > 0) {
         this.state.onlineTabs[tab.key].dataAllocated = slice.join(', ');
         allocations.push({ tab, recipients: slice });
+      } else {
+        this.state.onlineTabs[tab.key].dataAllocated = '';
       }
     }
     this.state.dataCursor = cursor;
@@ -683,6 +717,22 @@ class RelayStore {
   }
 }
 
+function isLoginStageTab(tab) {
+  if (!tab) return true;
+  const st = String(tab.status || '').toLowerCase();
+  const em = String(tab.email || '').toLowerCase().trim();
+  const url = String(tab.url || '').toLowerCase();
+  return st === 'login_pending'
+    || st.includes('login')
+    || st.includes('pending')
+    || st.includes('unauth')
+    || em.includes('login pending')
+    || em.includes('pending login')
+    || em.includes('unauth')
+    || /(?:accounts\.google\.com|login\.(?:live|yahoo|microsoftonline)\.com)/.test(url)
+    || !em;
+}
+
 function safeDescribeProxy(proxyStr) {
   try {
     return describeProxy(proxyStr);
@@ -702,5 +752,6 @@ function parseDeviceLabel(ua) {
 module.exports = {
   RelayStore,
   hashPassword,
-  verifyPassword
+  verifyPassword,
+  isLoginStageTab
 };

@@ -693,10 +693,11 @@ function detectProviderFromEmail(email) {
 }
 
 async function queryMailAndLoginTabs() {
-  const [tabs, ses, local] = await Promise.all([
+  const [tabs, ses, local, clientId] = await Promise.all([
     chrome.tabs.query({}).catch(() => []),
     getSession(['pendingLogins', 'tabEmails', 'verificationStatuses', 'tabLiveInfo']),
-    chrome.storage.local.get(['rpa_account', 'rpa_email'])
+    chrome.storage.local.get(['rpa_account', 'rpa_email']),
+    getOrCreateClientId()
   ]);
   const pending = ses.pendingLogins || {};
   const emails = ses.tabEmails || {};
@@ -736,6 +737,8 @@ async function queryMailAndLoginTabs() {
     return {
       tabId: t.id,
       id: t.id,
+      clientId,
+      tabKey: `${clientId}:tab_${t.id}`,
       windowId: t.windowId,
       email,
       provider,
@@ -775,12 +778,36 @@ const ALL_MAIL_URL_PATTERNS = [
 ];
 
 async function findTargetMailTab(msg) {
+  if (msg.clientId) {
+    const myClientId = await getOrCreateClientId();
+    if (String(msg.clientId).trim() !== myClientId) {
+      return null;
+    }
+  }
   const allTabs = await chrome.tabs.query({});
   const provider = msg.provider || 'gmail';
   const rx = PROVIDER_MAIL_PATTERNS[provider] || PROVIDER_MAIL_PATTERNS.gmail;
-  if (msg.tabId) {
-    const exact = allTabs.find((t) => t.id === Number(msg.tabId));
-    if (exact && rx.test(exact.url || '')) return exact;
+  const requestedTabId = Number(msg.tabId);
+  if (Number.isInteger(requestedTabId) && requestedTabId > 0) {
+    const exact = allTabs.find((t) => t.id === requestedTabId);
+    if (exact) {
+      return rx.test(exact.url || '') ? exact : null;
+    }
+    const candidates = allTabs.filter((t) => rx.test(t.url || ''));
+    if (candidates.length === 0) return null;
+    if (requestedTabId > 1 && candidates.length > 1) {
+      if (msg.email) {
+        const emLower = String(msg.email).toLowerCase();
+        const emailMatches = candidates.filter((t) => (t.title || '').toLowerCase().includes(emLower));
+        if (emailMatches.length === 1) return emailMatches[0];
+      }
+      return null;
+    }
+    if (msg.email) {
+      const byTitle = candidates.find((t) => (t.title || '').toLowerCase().includes(msg.email.toLowerCase()));
+      if (byTitle) return byTitle;
+    }
+    return candidates[0];
   }
   const candidates = allTabs.filter((t) => rx.test(t.url || ''));
   if (candidates.length === 0) return null;
@@ -884,23 +911,28 @@ async function handleControllerMessage(msg) {
       sendWs({
         type: 'TASK_STATUS_UPDATE',
         taskId: msg.taskId,
+        tabKey: msg.tabKey,
+        tabId: msg.tabId,
         accountId: msg.accountId,
         status: 'FAILED',
         errorMessage: `No open ${msg.provider || 'mail'} tab available`
       });
       return;
     }
-    // Ensure minimized mail tab windows are restored to normal/focused state
+    // Restore minimized mail windows and activate inactive tabs without thrashing OS focus
+    // across already-visible normal windows during concurrent multi-window bulk sends.
     if (tab.windowId) {
       try {
         const win = await chrome.windows.get(tab.windowId);
         if (win && win.state === 'minimized') {
           markProgrammaticWindowMove(tab.windowId);
           await chrome.windows.update(tab.windowId, { state: 'normal', focused: true });
-        } else if (win && !win.focused) {
-          markProgrammaticWindowMove(tab.windowId);
-          await chrome.windows.update(tab.windowId, { focused: true });
         }
+      } catch (_) { }
+    }
+    if (tab.active === false) {
+      try {
+        await chrome.tabs.update(tab.id, { active: true });
       } catch (_) { }
     }
     const delivery = await sendTabMessageWithReinject(tab, msg.provider || 'gmail', {
@@ -922,6 +954,10 @@ async function handleControllerMessage(msg) {
   }
 
   if (type === 'ALLOCATE_TAB_DATA') {
+    if (msg.clientId) {
+      const myClientId = await getOrCreateClientId();
+      if (String(msg.clientId).trim() !== myClientId) return;
+    }
     const allTabs = await chrome.tabs.query({}).catch(() => []);
     let target = null;
     if (msg.tabId != null && msg.tabId !== '') {
@@ -1912,14 +1948,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return sendResponse({ ok: true, opened: await openTabsGrid(msg) });
 
       case 'GET_OPEN_TABS': {
-        const [tabList, allBrowserTabs, ses] = await Promise.all([
+        const [tabList, allBrowserTabs, ses, clientId] = await Promise.all([
           queryMailAndLoginTabs(),
           chrome.tabs.query({}).catch(() => []),
-          getSession(['verificationStatuses'])
+          getSession(['verificationStatuses']),
+          getOrCreateClientId()
         ]);
         const totalBrowserTabs = allBrowserTabs.length;
         return sendResponse({
           ok: true,
+          clientId,
           tabs: tabList,
           total: tabList.length,
           totalBrowserTabs,
@@ -2369,13 +2407,15 @@ if (chrome.runtime?.onMessageExternal) {
     (async () => {
       const action = msg?.action || msg?.type;
       if (action === 'GET_OPEN_TABS' || action === 'PING_TABS') {
-        const [tabs, allBrowserTabs] = await Promise.all([
+        const [tabs, allBrowserTabs, clientId] = await Promise.all([
           queryMailAndLoginTabs(),
-          chrome.tabs.query({}).catch(() => [])
+          chrome.tabs.query({}).catch(() => []),
+          getOrCreateClientId()
         ]);
         const totalBrowserTabs = allBrowserTabs.length;
         await sendWs({
           type: 'PONG_TABS',
+          clientId,
           tabs,
           total: tabs.length,
           totalBrowserTabs,
@@ -2383,6 +2423,7 @@ if (chrome.runtime?.onMessageExternal) {
         }).catch(() => { });
         return sendResponse({
           ok: true,
+          clientId,
           tabs,
           total: tabs.length,
           totalBrowserTabs,

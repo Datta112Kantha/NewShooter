@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
-const { RelayStore } = require('./store');
+const { RelayStore, isLoginStageTab } = require('./store');
 const { WsHub } = require('./wsHub');
 const { BrowserManager } = require('./browserManager');
 const { parseBulkCredentials } = require('../core/credentials');
@@ -262,6 +262,7 @@ function createServer(options = {}) {
 
     const tabs = store.listOnlineTabs().filter((t) => {
       if (!t.isActive) return false;
+      if (isLoginStageTab(t)) return false;
       if (!store.state.shootSettings.forceStart && t.isBlocked) return false;
       return true;
     });
@@ -345,9 +346,10 @@ function createServer(options = {}) {
         });
       }
     } else {
-      // Allocate from dataList if tabs have no assigned dataAllocated yet
-      let anyMissing = tabs.some((t) => !t.dataAllocated);
-      if (anyMissing && store.getRemainingDataCount() > 0) {
+      // Allocate from dataList only if no ready tab has assigned dataAllocated yet
+      // (preserves deliberate partial allocations confirmed by the operator)
+      const anyAllocated = tabs.some((t) => Boolean(String(t.dataAllocated || '').trim()));
+      if (!anyAllocated && store.getRemainingDataCount() > 0) {
         const alloc = store.allocateDataForTabs(store.state.recordsPerTab);
         for (const { tab, recipients } of alloc.allocations) {
           wsHub.sendToTab(tab, {
@@ -368,7 +370,7 @@ function createServer(options = {}) {
         });
       }
 
-      const freshTabs = store.listOnlineTabs().filter((t) => t.isActive && (!t.isBlocked || store.state.shootSettings.forceStart));
+      const freshTabs = store.listOnlineTabs().filter((t) => t.isActive && !isLoginStageTab(t) && (!t.isBlocked || store.state.shootSettings.forceStart));
       for (const t of freshTabs) {
         const recipients = String(t.dataAllocated || '')
           .split(/[\s,;]+/)
@@ -1543,38 +1545,80 @@ function createServer(options = {}) {
         if (req.method === 'POST') {
           const body = await parseBodyParams(req);
           if (Array.isArray(body.tabs)) {
+            const scopeClientId = String(
+              body.clientId || body.tabs.find((t) => t && t.clientId)?.clientId || ''
+            ).trim();
             const activeTabIds = new Set();
             const activeKeys = new Set();
-            for (const t of body.tabs) {
-              const tid = (t.tabId !== undefined && t.tabId !== null && t.tabId !== '' && t.tabId !== 0) ? t.tabId : undefined;
-              if (tid !== undefined) {
-                activeTabIds.add(String(tid));
-              }
-              const k = t.tabKey || t.key || (tid !== undefined ? `tab_${tid}` : null);
-              if (k) activeKeys.add(String(k));
-            }
 
             const tabs = [];
-            for (const t of body.tabs) {
-              tabs.push(store.upsertOnlineTab(t));
+            for (const rawTab of body.tabs) {
+              if (!rawTab || typeof rawTab !== 'object') continue;
+              const tid = (rawTab.tabId !== undefined && rawTab.tabId !== null && rawTab.tabId !== '' && rawTab.tabId !== 0)
+                ? rawTab.tabId
+                : undefined;
+              let resolvedClientId = String(rawTab.clientId || scopeClientId || '').trim();
+              let resolvedTabKey = rawTab.tabKey || rawTab.key || undefined;
+
+              // If a keyless legacy REST sync reports a tabId that uniquely belongs to an
+              // already-registered profile-scoped tab, update that scoped row in place so
+              // clientId, WS bindings, and dataAllocated are never stripped or duplicated.
+              if (!resolvedClientId && tid !== undefined && !resolvedTabKey) {
+                const rawEmail = String(rawTab.email || '').trim().toLowerCase();
+                const matches = Object.values(store.state.onlineTabs).filter((existing) => {
+                  if (!existing || String(existing.tabId) !== String(tid)) return false;
+                  if (!existing.clientId) return false;
+                  const exEmail = String(existing.email || '').trim().toLowerCase();
+                  return !rawEmail || !exEmail || rawEmail === exEmail || /login pending|pending login|unauth/.test(exEmail);
+                });
+                if (matches.length === 1) {
+                  resolvedClientId = matches[0].clientId;
+                  resolvedTabKey = matches[0].key;
+                }
+              }
+
+              if (tid !== undefined) activeTabIds.add(String(tid));
+              const stored = store.upsertOnlineTab({
+                ...rawTab,
+                ...(resolvedClientId ? { clientId: resolvedClientId } : {}),
+                ...(resolvedTabKey ? { tabKey: resolvedTabKey } : {})
+              });
+              activeKeys.add(stored.key);
+              tabs.push(stored);
             }
 
-            // Prune stale tabs not in the active snapshot
+            // Prune stale tabs scoped strictly to the reporting browser instance (scopeClientId)
+            // so one Chrome profile's dashboard poll NEVER wipes tabs from other browser instances.
             const now = Date.now();
             let stateMutated = false;
             for (const [k, v] of Object.entries(store.state.onlineTabs)) {
+              const vClientId = String(v.clientId || '').trim();
               const vTid = (v.tabId !== undefined && v.tabId !== null && v.tabId !== 0) ? String(v.tabId) : null;
-              const inActiveSnapshot = (vTid && activeTabIds.has(vTid)) || activeKeys.has(k);
+              const inActiveSnapshot = activeKeys.has(k) || (!vClientId && !scopeClientId && vTid && activeTabIds.has(vTid));
 
-              // 1. Remove duplicate/stale entries for tabs in active snapshot under different keys
-              if (vTid && activeTabIds.has(vTid) && k !== `tab_${vTid}` && !activeKeys.has(k)) {
-                delete store.state.onlineTabs[k];
-                stateMutated = true;
+              if (body.replace && !scopeClientId) {
+                if (!inActiveSnapshot) {
+                  delete store.state.onlineTabs[k];
+                  stateMutated = true;
+                }
                 continue;
               }
 
-              // 2. If explicit snapshot/replace requested, or tab is marked inactive/closed, or stale (>60s idle and not in snapshot)
-              if (body.snapshot || body.replace) {
+              if (scopeClientId) {
+                // Only prune real browser tabs (tabId > 0) owned by this exact profile
+                if (vClientId === scopeClientId && Number(v.tabId) > 0 && (body.snapshot || body.replace)) {
+                  if (!activeKeys.has(k)) {
+                    delete store.state.onlineTabs[k];
+                    stateMutated = true;
+                  }
+                }
+                continue;
+              }
+
+              // Keyless REST sync: never prune profile-scoped WS tabs belonging to live browser instances
+              if (vClientId) continue;
+
+              if (body.snapshot) {
                 if (!inActiveSnapshot) {
                   delete store.state.onlineTabs[k];
                   stateMutated = true;
@@ -2059,7 +2103,7 @@ function createServer(options = {}) {
         }
 
         const selectedDomains = Array.isArray(body.selectedDomains) ? body.selectedDomains : (store.state.gmass.selectedDomains || []);
-        const allTabs = store.listOnlineTabs().filter((t) => t.isActive && !t.isBlocked);
+        const allTabs = store.listOnlineTabs().filter((t) => t.isActive && !t.isBlocked && !isLoginStageTab(t));
         const tabs = selectedDomains.length > 0
           ? allTabs.filter((t) => selectedDomains.some((dom) => String(t.email || '').toLowerCase().endsWith(`@${dom.toLowerCase()}`)))
           : allTabs;

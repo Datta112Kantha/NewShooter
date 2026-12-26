@@ -86,11 +86,30 @@
     if (gmResp.gmass?.sentLog) renderLog(gmResp.gmass.sentLog);
     updateDomainBadge();
 
-    // Query extension tabs asynchronously without blocking page interaction
+    // Query extension tabs asynchronously without overwriting other connected browser profiles
     if (C.queryExtensionTabs || C.pingExtension) {
       (C.queryExtensionTabs ? C.queryExtensionTabs(1000) : C.pingExtension(1000))
-        .then((extResp) => {
-          if (extResp?.tabs && Array.isArray(extResp.tabs) && extResp.tabs.length > 0) {
+        .then(async (extResp) => {
+          if (!extResp || !Array.isArray(extResp.tabs)) return;
+          const clientId = String(
+            extResp.clientId || extResp.tabs.find((t) => t && t.clientId)?.clientId || ''
+          ).trim();
+          if (extResp.tabs.length > 0 || clientId) {
+            const apiRes = await C.apiJson('/api/tabs', {
+              method: 'POST',
+              body: JSON.stringify({
+                tabs: extResp.tabs,
+                snapshot: true,
+                ...(clientId ? { clientId } : {})
+              })
+            }).catch(() => null);
+            if (apiRes && Array.isArray(apiRes.onlineTabs)) {
+              onlineTabs = apiRes.onlineTabs;
+              updateDomainBadge();
+              return;
+            }
+          }
+          if (extResp.tabs.length > 0 && onlineTabs.length === 0) {
             onlineTabs = extResp.tabs;
             updateDomainBadge();
           }

@@ -30,15 +30,33 @@
 
   async function applyExtensionTabs(resp) {
     if (!resp) return;
-    if (Array.isArray(resp.tabs) && resp.tabs.length > 0) {
-      state.onlineTabs = resp.tabs;
-      renderTabsTable();
-      updateDockEstimate();
-      await C.apiJson('/api/tabs', { method: 'POST', body: JSON.stringify({ tabs: resp.tabs, snapshot: true }) }).catch(() => {});
+    const clientId = String(
+      resp.clientId || (Array.isArray(resp.tabs) ? resp.tabs.find((t) => t && t.clientId)?.clientId : '') || ''
+    ).trim();
+    if (Array.isArray(resp.tabs) && (resp.tabs.length > 0 || clientId)) {
+      const apiRes = await C.apiJson('/api/tabs', {
+        method: 'POST',
+        body: JSON.stringify({
+          tabs: resp.tabs,
+          snapshot: true,
+          ...(clientId ? { clientId } : {})
+        })
+      }).catch(() => null);
+      if (apiRes && Array.isArray(apiRes.onlineTabs)) {
+        state.onlineTabs = apiRes.onlineTabs;
+        renderTabsTable();
+        updateDockEstimate();
+      } else if (resp.tabs.length > 0 && (!state.onlineTabs || state.onlineTabs.length === 0)) {
+        state.onlineTabs = resp.tabs;
+        renderTabsTable();
+        updateDockEstimate();
+      }
     }
-    const totalCount = typeof resp.totalBrowserTabs === 'number'
+    const reportedCount = typeof resp.totalBrowserTabs === 'number'
       ? resp.totalBrowserTabs
       : (typeof resp.total === 'number' ? resp.total : (resp.tabs?.length || 0));
+    const activeOnlineCount = (state.onlineTabs || []).filter((t) => t && t.isActive !== false).length;
+    const totalCount = Math.max(reportedCount, activeOnlineCount);
     state.totalOpenTabs = totalCount;
     const badge = document.getElementById('totalOpenTabsBadge');
     if (badge) {
@@ -599,11 +617,14 @@
     const el = document.getElementById('dockEstText');
     if (!el) return;
     const perTab = Math.max(1, Number(document.getElementById('recordsPerTabInput')?.value || state.recordsPerTab || 5));
-    const activeTabs = (state.onlineTabs || []).filter((t) => t.isActive && !t.isBlocked).length;
+    const isLogin = (t) => C.isLoginStageTab ? C.isLoginStageTab(t) : (!t.email || String(t.email).includes('Login Pending') || String(t.status) === 'login_pending');
+    const activeTabs = (state.onlineTabs || []).filter((t) => t.isActive && !t.isBlocked && !isLogin(t)).length;
     const availData = Number(state.dataCount || 0);
     const totalEst = availData > 0 ? Math.min(availData, activeTabs * perTab) : activeTabs * perTab;
-    const avgPerTab = activeTabs > 0 ? Math.floor(totalEst / activeTabs) : perTab;
-    el.textContent = `≈ ${avgPerTab}/tab · ${totalEst} total (${activeTabs} tabs)`;
+    const minPerTab = activeTabs > 0 ? Math.floor(totalEst / activeTabs) : perTab;
+    const maxPerTab = activeTabs > 0 ? Math.ceil(totalEst / activeTabs) : perTab;
+    const perTabText = minPerTab === maxPerTab ? `${minPerTab}/tab` : `${minPerTab}-${maxPerTab}/tab`;
+    el.textContent = `≈ ${perTabText} · ${totalEst} total (${activeTabs} tabs)`;
   }
 
   function updateConvertBarVisibility() {
@@ -1323,7 +1344,8 @@
 
     // Main SHOOT & ABORT buttons
     document.getElementById('sendButton').addEventListener('click', async () => {
-      const activeTabs = (state.onlineTabs || []).filter((t) => t.isActive && (!t.isBlocked || state.shootSettings?.forceStart));
+      const isLogin = (t) => C.isLoginStageTab ? C.isLoginStageTab(t) : (!t.email || String(t.email).includes('Login Pending') || String(t.status) === 'login_pending');
+      const activeTabs = (state.onlineTabs || []).filter((t) => t.isActive && !isLogin(t) && (!t.isBlocked || state.shootSettings?.forceStart));
       const unalloc = activeTabs.filter((t) => !String(t.dataAllocated || '').trim());
       const hasAlloc = activeTabs.some((t) => String(t.dataAllocated || '').trim());
       if (unalloc.length > 0 && hasAlloc) {

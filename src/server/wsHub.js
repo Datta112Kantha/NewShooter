@@ -952,13 +952,21 @@ class WsHub {
   }
 
   isAccountConnected(accountId, tabKey = null, clientId = null) {
+    const cleanClientId = String(clientId || '').trim();
     if (tabKey) {
       const byTab = this.agentsByTabKey.get(tabKey);
-      if (byTab && !byTab.closed && !byTab.socket?.destroyed) return true;
+      if (byTab && !byTab.closed && !byTab.socket?.destroyed) {
+        if (!cleanClientId || !byTab.clientId || byTab.clientId === cleanClientId) return true;
+      }
     }
-    if (clientId) {
-      const byClient = this.agentsByClientId.get(clientId);
+    if (cleanClientId) {
+      const byClient = this.agentsByClientId.get(cleanClientId);
       if (byClient && !byClient.closed && !byClient.socket?.destroyed) return true;
+      for (const c of this.clients) {
+        if (c.role !== 'agent' || c.closed || c.socket?.destroyed) continue;
+        if (c.clientId === cleanClientId) return true;
+      }
+      return false;
     }
     if (!accountId) return false;
     const exact = this.agentsByAccount.get(accountId);
@@ -985,23 +993,37 @@ class WsHub {
   sendToTab(target, payload) {
     const t = target || {};
     const tabKey = t.tabKey || t.key || payload?.tabKey || null;
-    const clientId = t.clientId || payload?.clientId || null;
+    const clientId = String(t.clientId || payload?.clientId || '').trim();
     const accountId = t.accountId || payload?.accountId || null;
     const email = t.email || payload?.email || '';
 
     // 1. Exact tabKey match (supports multiple tabs per Chrome profile & multiple Chrome profiles)
     if (tabKey) {
       const byTab = this.agentsByTabKey.get(tabKey);
-      if (byTab && !byTab.closed && !byTab.socket?.destroyed && byTab.sendJson(payload)) return true;
+      if (
+        byTab && !byTab.closed && !byTab.socket?.destroyed &&
+        (!clientId || !byTab.clientId || byTab.clientId === clientId) &&
+        byTab.sendJson(payload)
+      ) {
+        return true;
+      }
     }
 
-    // 2. Exact profile clientId match
+    // 2. Exact profile clientId match — when a tab is pinned to a specific browser instance
+    // (clientId), NEVER hijack a different connected Chrome profile's WebSocket if it is offline.
     if (clientId) {
       const byClient = this.agentsByClientId.get(clientId);
       if (byClient && !byClient.closed && !byClient.socket?.destroyed && byClient.sendJson(payload)) return true;
+      for (const c of this.clients) {
+        if (c.role !== 'agent' || c.closed || c.socket?.destroyed) continue;
+        if (c.clientId === clientId || (tabKey && c.tabKeys?.has(tabKey) && (!c.clientId || c.clientId === clientId))) {
+          if (c.sendJson(payload)) return true;
+        }
+      }
+      return false;
     }
 
-    // 3. Exact accountId match
+    // 3. Exact accountId match (legacy/unscoped clients without clientId)
     if (accountId) {
       const exact = this.agentsByAccount.get(accountId);
       if (exact && !exact.closed && !exact.socket?.destroyed && exact.sendJson(payload)) return true;
@@ -1016,7 +1038,6 @@ class WsHub {
       const cEmail = String(c.email || '').toLowerCase();
       if (
         (tabKey && c.tabKeys?.has(tabKey)) ||
-        (clientId && c.clientId === clientId) ||
         (accountId && (c.accountId === accountId || c.accountIds?.has(accountId))) ||
         (targetLower && (cEmail === targetLower || c.emails?.has(targetLower))) ||
         (accEmail && (cEmail === accEmail || c.emails?.has(accEmail)))

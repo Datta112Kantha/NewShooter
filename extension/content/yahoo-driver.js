@@ -461,14 +461,38 @@
     return true;
   }
 
+  const pendingDispatchQueue = [];
+  let dispatchQueueRunning = false;
+  let dispatchAbortEpoch = 0;
+
+  async function drainDispatchQueue() {
+    if (dispatchQueueRunning) return;
+    dispatchQueueRunning = true;
+    try {
+      while (pendingDispatchQueue.length > 0) {
+        const item = pendingDispatchQueue.shift();
+        if (!item || item.epoch !== dispatchAbortEpoch) continue;
+        await executeSend(item.payload);
+        if (pendingDispatchQueue.length > 0 && !abortFlag) {
+          await DOM.sleep(250);
+        }
+      }
+    } finally {
+      dispatchQueueRunning = false;
+    }
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.action === 'EXECUTE_DISPATCH') {
-      executeSend(msg.payload);
+      pendingDispatchQueue.push({ payload: msg.payload, epoch: dispatchAbortEpoch });
+      drainDispatchQueue();
       sendResponse({ ok: true });
       return true;
     }
     if (msg.action === 'ABORT_DISPATCH') {
       abortFlag = true;
+      dispatchAbortEpoch += 1;
+      pendingDispatchQueue.length = 0;
       if (msg.reload) setTimeout(() => window.location.reload(), 200);
       sendResponse({ ok: true });
       return true;
